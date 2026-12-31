@@ -430,7 +430,7 @@
       }
     },
     {
-      "title": "Top 10 decoy ports by bans",
+      "title": "Top 10 decoy ports by bans in the time range",
       "type": "bargauge",
       "gridPos": {
         "h": 8,
@@ -440,7 +440,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, sum by (dport) (hp_band_bans_by_port_total))",
+          "expr": "topk(10, sum by (dport) (increase(hp_band_bans_by_port_total[$__range])) > 0)",
           "legendFormat": "{{dport}}",
           "refId": "A",
           "instant": true
@@ -449,7 +449,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "color": {
+          "decimals": 0, "color": {
             "mode": "continuous-BlYlRd"
           }
         }

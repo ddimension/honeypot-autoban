@@ -63,4 +63,35 @@ later(lambda:b.ban("198.51.100.70"),False)                     # the same source
 b.state["v4"]["198.51.100.70"]["expiry"]-=61; later(lambda:b.ban("198.51.100.70"),True); tag=b.etag()
 assert "198.51.100.70" not in later(lambda:b.set_local("kal","10.0.0.1",["198.51.100.70/32"]),True)[2]; eq(b._waiting,0)
 srv.shutdown()
+
+# counters survive a restart, a broken copy of them does not cost the bans
+with b._lock: b.save_state()
+before,bans=b.render_metrics(),dict(b.state["v4"]); assert 'dport="0"' in before and bans
+def reload():
+    for k,v in b.metrics.items():
+        if isinstance(v,int): b.metrics[k]=0
+        else: v.clear()
+    b.load_state()
+reload(); eq(b.render_metrics(),before); eq(b.state["v4"],bans); assert "metrics" not in b.state
+for bad in ([],{"bans":5},{"hits":[["v4","x",None]]}):
+    s=j.load(open(b.STATE)); s["metrics"]=bad; j.dump(s,open(b.STATE,"w")); reload(); eq(b.state["v4"],bans)
+s.pop("metrics"); j.dump(s,open(b.STATE,"w")); reload(); eq(b.state["v4"],bans)
+# the same with a real process: SIGTERM saves a hit that banned nobody
+import subprocess,socket
+with socket.socket() as q: q.bind(("127.0.0.1",0)); port=q.getsockname()[1]
+u="http://127.0.0.1:%d"%port
+def run(f):
+    p=subprocess.Popen([sys.executable,b.__file__],env={**os.environ,"HP_BAND_TOKEN":"t","HP_LISTEN":"127.0.0.1:%d"%port,"HP_STATE":d+"/s2"},stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try: urllib.request.urlopen(u+"/healthz",timeout=5); break
+            except OSError: time.sleep(.05)
+        f()
+    finally: p.terminate()
+    eq(p.wait(5),0)
+run(lambda: eq(post({"src_ip":"10.1.1.1","site":"s","dport":23})["status"],"allowlisted"))
+def check():
+    m=urllib.request.urlopen(u+"/metrics",timeout=5).read().decode()
+    assert 'hp_band_allow_skips_total{ver="v4",site="s"} 1' in m and 'hits_total{ver="v4",site="s",dport="23"} 1' in m,m
+run(check)
 print("hp-band: all checks passed")

@@ -23,7 +23,7 @@ X-HP-Token), GET /metrics and GET /healthz (open).
 /banned.nft has an ETag. A request with "If-None-Match: <etag>" and "X-HP-Wait:
 <seconds>" (at most 50) is answered when the list changes, or with 304 after that time.
 """
-import hmac, ipaddress, json, os, re, subprocess, sys, threading, time
+import hmac, ipaddress, json, os, re, signal, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = os.environ.get("HP_STATE", "band_state.json")
@@ -31,7 +31,7 @@ ALLOWLIST = os.environ.get("HP_ALLOWLIST", "allowlist.conf")
 EDGES = os.environ.get("HP_EDGES", "edges.conf")
 TOKEN = os.environ.get("HP_BAND_TOKEN", "")
 
-# --- Prometheus counters (in memory) ---
+# --- Prometheus counters (kept in the state file across restarts) ---
 from collections import defaultdict
 metrics = {
     "bans": defaultdict(int),          # (ver, site) -> int
@@ -56,6 +56,7 @@ _waiting = 0
 # state["v4"/"v6"] = { key: {"expiry": ts, "ttl": cur_ttl, "hits": n, "first": ts} }
 # state["local"] = { "site|reporter": {"expiry": ts, "nets": [...]} }: own networks that
 # the sensors report (dynamic uplinks, delegated prefixes). Never banned.
+# The file also has "metrics": { name: count or [[label, ..., count], ...] }.
 state = {"v4": {}, "v6": {}, "local": {}}
 LOCAL_TTL = 86400
 BODY_MAX = 65536
@@ -103,7 +104,22 @@ def load_state():
         state.setdefault("v4", {}); state.setdefault("v6", {})
         state.setdefault("local", {})
     except FileNotFoundError:
-        pass
+        return
+    try:
+        load_metrics(state.pop("metrics", {}))
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        log({"event": "metrics_ignored", "error": str(e)})   # counters start at 0, bans stay
+
+def dump_metrics():
+    return {k: v if isinstance(v, int) else [[*labels, n] for labels, n in list(v.items())]
+            for k, v in metrics.items()}
+
+def load_metrics(saved):
+    for k in metrics.keys() & saved.keys():
+        if isinstance(metrics[k], int):
+            metrics[k] = int(saved[k])
+        else:
+            metrics[k].update({tuple(map(str, labels)): int(n) for *labels, n in saved[k]})
 
 def etag():
     return f"{_boot}-{_version}"
@@ -129,7 +145,8 @@ def banned_nft(have, wait):
 
 def save_state():
     tmp = STATE + ".tmp"
-    json.dump(state, open(tmp, "w", encoding="utf-8"))
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({**state, "metrics": dump_metrics()}, f)
     os.replace(tmp, STATE)
 
 def parse(kind, s):
@@ -266,10 +283,10 @@ def ban(ip, dport=None, site=None):
             ttl = state[ver][key]["ttl"]
         if changed:
             list_changed()
+        metrics["bans"][(ver, site or "unknown")] += 1
+        metrics["bans_by_port"][(ver, site or "unknown", str(dport or 0))] += 1
         save_state()
     push_edges(ver, key, ttl, "honeypot_banned" if ver == "v4" else "honeypot_banned6")
-    metrics["bans"][(ver, site or "unknown")] += 1
-    metrics["bans_by_port"][(ver, site or "unknown", str(dport or 0))] += 1
     log({"event": "ban", "key": key, "ver": ver, "ttl": ttl, "dport": dport, "site": site})
     return {"status": "banned", "key": key, "ttl": ttl}
 
@@ -325,6 +342,7 @@ def render_metrics():
     return "\n".join(lines) + "\n"
 
 def expire_loop():
+    saved = dump_metrics()
     while True:
         time.sleep(60)
         now = int(time.time())
@@ -336,8 +354,9 @@ def expire_loop():
             for k in [k for k, r in state["local"].items() if r["expiry"] <= now]:
                 del state["local"][k]; changed = True
                 refresh_local()
-            if changed:
+            if changed or dump_metrics() != saved:   # hits that banned nobody count too
                 save_state()
+                saved = dump_metrics()
 
 def render_nft():
     """The whole ban list as an nft script for the table `inet honeypot`."""
@@ -456,7 +475,14 @@ def main():
     srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), H)
     log({"event": "start", "listen": f"{host}:{port}", "allow_nets": len(ALLOW),
          "edges": [n for n, _ in EDGE_LIST], "ttl": TTL, "push": PUSH})
-    srv.serve_forever()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        with _lock:
+            save_state()
 
 if __name__ == "__main__":
     main()

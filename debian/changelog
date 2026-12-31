@@ -1,3 +1,11 @@
+honeypot-autoban (1.1.1-0~av1) trixie; urgency=medium
+
+  * hp-band: the Prometheus counters are kept in the state file and survive a
+    restart.
+  * Dashboard: the top 10 decoy ports count the bans in the selected time range.
+
+ -- Andre Valentin <avalentin@marcant.net>  Thu, 31 Dec 2026 17:15:00 +0100
+
 honeypot-autoban (1.1.0-0~av1) trixie; urgency=medium
 
   * Long polling: hp-band holds the request of an enforcer until the ban list
