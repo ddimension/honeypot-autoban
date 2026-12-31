@@ -38,7 +38,7 @@ b.TOKEN="t"; srv=b.ThreadingHTTPServer(("127.0.0.1",0),b.H); threading.Thread(ta
 def post(o,p="/hit",t="t"): return json.load(urllib.request.urlopen(urllib.request.Request(u+p,json.dumps(o).encode(),{"X-HP-Token":t}),timeout=5))
 for k in (None,"",[1],'x"} 1\nevil 1'): eq(post({"src_ip":"198.51.100.8","kind":k,"id":{},"count":None})["status"],"counted")
 m=urllib.request.urlopen(u+"/metrics",timeout=5).read().decode(); assert "\nevil" not in m and 'matches_total{kind="look",count="events",limit="2",result="observe"} 1' in m,m
-eq(post({"src_ip":"198.51.100.1"},"/unban")["unbanned"],["198.51.100.1"]); assert "198.51.100.1" not in b.state["v4"]
+eq(post({"src_ip":"198.51.100.8"},"/event")["status"],"counted"); eq(post({"src_ip":"198.51.100.1"},"/unban")["unbanned"],["198.51.100.1"]); assert "198.51.100.1" not in b.state["v4"]
 try: post({"src_ip":"198.51.100.4"},"/unban","x"); assert 0
 except urllib.error.HTTPError as x: eq(x.code,403)
 open(d+"/c","w").write("HP_BAND_TOKEN=t\nHP_LISTEN=0.0.0.0:%d\n"%srv.server_port)
@@ -70,10 +70,11 @@ eq(A(P+"Login aborted: x (no_auth_attempts): user=<(auth failed, 9 attempts) (au
 eq(A("sshd: "+bad%(1,"x")),None)
 # the whole plugin, speaking omprog's protocol; a dead ban service makes rsyslog repeat
 b.RULE_LIST[:]=[("auth-fail","distinct",2,3600,3600,"ban")]; b.events.clear()
-open(d+"/p","w").write("HP_BAND_URL=%s/hit\nHP_BAND_TOKEN=t\nHP_SITE=x\n"%u)
+open(d+"/p","w").write("HP_BAND_URL=%s/event\nHP_BAND_TOKEN=t\nHP_SITE=x\n"%u)
 p=subprocess.Popen([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/p"},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 def say(s): p.stdin.write(s+"\n"); p.stdin.flush(); return p.stdout.readline().strip()
 eq(p.stdout.readline(),"OK\n"); L=lambda n: json.dumps({"msg":bad%(1,n),"ts":str(now)})
 eq([say(x) for x in ("nix","[]",'{"msg":5,"ts":"1"}',L("a"),L("b"))],["OK"]*5); assert "8.8.8.8" in b.state["v4"]
+open(d+"/q","w").write("HP_BAND_URL=%s/hit\nHP_BAND_TOKEN=t\n"%u); eq(subprocess.run([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/q"},stdin=subprocess.DEVNULL,capture_output=True).returncode,1)
 srv.shutdown(); srv.server_close(); assert say(L("c")).startswith("Error"); p.stdin.close(); eq(p.wait(5),0)
 print("hp-band rules, hp-rsyslog: all checks passed")

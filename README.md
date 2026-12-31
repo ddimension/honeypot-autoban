@@ -75,14 +75,14 @@ systemctl enable --now hp-band
   two of its /64 are banned at the same time, and the /48 with three of its /56.
 - Networks in `hp-band.allow` and those the sensors report are never banned, also
   not as part of a wider range.
-- `/hit`, `/list` and `/banned.nft` need the token. `/metrics` and `/healthz` are
+- `/hit`, `/event`, `/list` and `/banned.nft` need the token. `/metrics` and `/healthz` are
   open. The service speaks plain http: keep it in a trusted network or behind a
   reverse proxy with https.
 - `contrib/grafana/honeypot.json` is a dashboard for the metrics.
 
 ### Events of real services
 
-A report with a `kind` comes from a real service, for example through hp-rsyslog.
+A POST to `/event` comes from a real service, for example through hp-rsyslog.
 It bans nobody by itself: `hp-band.rules` says how many of them within which time
 do. **All rules start with `observe`**: they only log what they would have done
 (`"event":"rule"`) and count it (`hp_band_rule_matches_total`). `ban` enforces.

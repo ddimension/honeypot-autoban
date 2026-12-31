@@ -20,11 +20,11 @@ Configuration (environment):
   HP_RULE_BANS_MAX  bans by rules per hour, above that only logged (default 50)
   HP_OK_DAYS        a source with a good login is spared by the rules this long (default 7)
 
-A hit without "kind" comes from a decoy port and bans at once. One with a "kind"
-(a failed login, an unknown web host) is counted and bans when a rule says so.
+/hit comes from a decoy port and bans at once. /event has a "kind" (a failed login,
+an unknown web host), is counted and bans when a rule says so.
 "hp-band unban ADDRESS" on the same host lifts a ban.
 
-Endpoints: POST /hit, POST /unban (only from this host), GET /banned.nft, GET /list (all with the header
+Endpoints: POST /hit, POST /event, POST /unban (only from this host), GET /banned.nft, GET /list (all with the header
 X-HP-Token), GET /metrics and GET /healthz (open).
 
 /banned.nft has an ETag. A request with "If-None-Match: <etag>" and "X-HP-Wait:
@@ -560,7 +560,7 @@ class H(BaseHTTPRequestHandler):
             self.rfile.readline(4)
 
     def do_POST(self):
-        if self.path not in ("/hit", "/unban"):
+        if self.path not in ("/hit", "/event", "/unban"):
             return self._send(404, b"not found\n")
         if not self._authorized():
             metrics["bad_token"] += 1
@@ -591,9 +591,9 @@ class H(BaseHTTPRequestHandler):
         ip = hit.get("src_ip")
         if not ip:
             return self._send(400, b"no src_ip\n")
-        if "kind" in hit:
+        if self.path == "/event" or "kind" in hit:
             # never fall back to a ban at once
-            kind = re.sub(r"[^a-z0-9-]", "_", str(hit["kind"])[:32])
+            kind = re.sub(r"[^a-z0-9-]", "_", str(hit.get("kind"))[:32])
             res = event(ip, kind, site, str(hit.get("id") or "")[:64], hit.get("count", 1), hit.get("ts"))
         else:
             res = ban(ip, dport, site)

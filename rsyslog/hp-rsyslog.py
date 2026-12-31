@@ -9,7 +9,7 @@ It speaks omprog's confirmation protocol: "OK" when a line is done, anything els
 makes rsyslog keep the line and repeat it, so nothing is lost while hp-band is down.
 
 Configuration (/etc/hp-rsyslog.conf or HP_CONF; KEY=VALUE):
-  HP_BAND_URL     e.g. http://ban.example.net:8080/hit
+  HP_BAND_URL     e.g. http://ban.example.net:8080/event
   HP_BAND_TOKEN   shared token
   HP_SITE         name of this site
   HP_HOSTS        own web hosts, comma-separated, "*.example.net" covers all below it;
@@ -130,6 +130,8 @@ def main():
         rep = Reporter(load_conf(os.environ.get("HP_CONF", "/etc/hp-rsyslog.conf")))
         if not rep.url or not rep.token:
             raise KeyError("HP_BAND_URL or HP_BAND_TOKEN is empty")
+        if not rep.url.endswith("/event"):      # /hit of an old hp-band bans at once
+            raise KeyError("HP_BAND_URL must end in /event")
     except (OSError, KeyError) as e:
         syslog.syslog(syslog.LOG_ERR, f"configuration: {e}")
         sys.exit(f"hp-rsyslog: configuration: {e}")
