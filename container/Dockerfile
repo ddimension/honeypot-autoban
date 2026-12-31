@@ -4,7 +4,7 @@
 FROM alpine:3 AS build
 RUN apk add --no-cache gcc make musl-dev linux-headers pkgconf curl-dev curl-static \
 	openssl-libs-static nghttp2-static zlib-static brotli-static zstd-static \
-	libidn2-static libunistring-static libpsl-static c-ares-static
+	libidn2-static libunistring-static libpsl-static nghttp3-static
 COPY . /src
 WORKDIR /src
 RUN ./configure --with-init=none --disable-enforcer LDFLAGS="-static -s" \

@@ -21,7 +21,7 @@ Description: honeypot sensor with decoy TCP ports
 
 Package: hp-enforcer
 Architecture: all
-Depends: ${misc:Depends}, nftables, curl, bsdutils
+Depends: ${misc:Depends}, nftables, curl
 Description: apply a honeypot ban list to nftables
  Polls the ban list of a central ban service (hp-band) and drops the listed
  sources in an nftables table of its own, before connection tracking.
