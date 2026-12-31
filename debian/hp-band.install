@@ -2,3 +2,4 @@ usr/sbin/hp-band
 usr/lib/systemd/system/hp-band.service
 etc/hp-band.conf
 etc/hp-band.allow
+etc/hp-band.rules

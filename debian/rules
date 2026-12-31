@@ -6,7 +6,7 @@ include /usr/share/dpkg/buildtools.mk
 	dh $@
 
 override_dh_auto_configure:
-	./configure --prefix=/usr --with-init=systemd --enable-band \
+	./configure --prefix=/usr --with-init=systemd --enable-band --enable-rsyslog \
 		CC="$(CC)" CFLAGS="$$(dpkg-buildflags --get CFLAGS)" \
 		CPPFLAGS="$$(dpkg-buildflags --get CPPFLAGS)" \
 		LDFLAGS="$$(dpkg-buildflags --get LDFLAGS)"

@@ -11,6 +11,7 @@ attacker ──► hp-sensor ──report──► hp-band ◄─follow── hp
 |---|---|
 | `hp-sensor` | listens on decoy TCP ports (IPv4 and IPv6), closes every connection at once and reports its source. C, needs only libcurl |
 | `hp-band` | the central service: allowlist, ban list with growing timeouts, Prometheus metrics. Python, standard library only |
+| `hp-rsyslog` | plugin for rsyslog: reports unknown web hosts (Traefik) and failed logins (Dovecot) from the logs. Python, standard library only |
 | `hp-enforcer` | follows the ban list (long polling: a new ban is in force about a second later) and drops the listed sources in its own table `inet honeypot` (prerouting, priority raw), so a reload of the firewall leaves it alone. Shell, needs `nft` and `curl` |
 
 Sensor and enforcer run on OpenWrt and Debian, the service on Debian (or
@@ -78,6 +79,42 @@ systemctl enable --now hp-band
   open. The service speaks plain http: keep it in a trusted network or behind a
   reverse proxy with https.
 - `contrib/grafana/honeypot.json` is a dashboard for the metrics.
+
+### Events of real services
+
+A report with a `kind` comes from a real service, for example through hp-rsyslog.
+It bans nobody by itself: `hp-band.rules` says how many of them within which time
+do. **All rules start with `observe`**: they only log what they would have done
+(`"event":"rule"`) and count it (`hp_band_rule_matches_total`). `ban` enforces.
+
+- Different login names from one source are an attack much sooner than one name
+  again and again, which is usually a device with an old password.
+- A source with a good login in the last 7 days is never banned by a rule.
+- At most 50 bans per hour come from rules, the rest is only logged.
+- `hp-band unban ADDRESS` lifts a ban, on the host of the service.
+
+The report is `{"src_ip","site","kind","id","count","ts"}`: `id` tells names apart,
+`ts` is the unix time of the event.
+
+## hp-rsyslog
+
+```sh
+apt install hp-rsyslog
+editor /etc/hp-rsyslog.conf
+cp /usr/share/doc/hp-rsyslog/examples/10-hp-rsyslog.conf /etc/rsyslog.d/
+editor /etc/rsyslog.d/…      # call the ruleset where the lines arrive, see the comments
+rsyslogd -N1 && systemctl restart rsyslog
+```
+
+- It runs as rsyslog's `omprog` output and gets only the lines the ruleset selects.
+  While hp-band is down, rsyslog keeps them in a queue of their own.
+- Whoever can forge a log line can have an address banned. Accept these lines only
+  from senders you trust, over TCP.
+- Traefik: the JSON access log is best. The text log has no host name, so a wrong
+  path on a real host looks the same (`http-noroute`).
+- Dovecot: temporary failures and connections without a login do not count.
+- Private addresses are ignored. If you only see those, the service does not get
+  the address of the client (proxy protocol, `externalTrafficPolicy: Local`).
 
 ## hp-sensor
 

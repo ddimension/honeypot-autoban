@@ -12,6 +12,8 @@ init=auto
 sensor=yes
 enforcer=yes
 band=no
+rsyslog=no
+docdir='$(prefix)/share/doc'
 
 usage() {
 	cat <<-EOT
@@ -26,6 +28,7 @@ usage() {
 		  --disable-sensor        do not build hp-sensor (which needs libcurl)
 		  --disable-enforcer      do not install hp-enforcer
 		  --enable-band           install hp-band, the central service (systemd or none)
+		  --enable-rsyslog        install hp-rsyslog, the plugin for rsyslog
 
 		Variables: CC CPPFLAGS CFLAGS LDFLAGS CURL_CFLAGS CURL_LIBS
 	EOT
@@ -48,6 +51,8 @@ for arg; do
 	--disable-enforcer) enforcer=no ;;
 	--enable-band) band=yes ;;
 	--disable-band) band=no ;;
+	--enable-rsyslog) rsyslog=yes ;;
+	--disable-rsyslog) rsyslog=no ;;
 	-h|--help) usage; exit 0 ;;
 	CC=*) CC=$val ;;
 	CPPFLAGS=*) CPPFLAGS=$val ;;
@@ -107,6 +112,8 @@ INIT = $init
 SENSOR = $sensor
 ENFORCER = $enforcer
 BAND = $band
+RSYSLOG = $rsyslog
+docdir = $docdir
 CC = $CC
 CPPFLAGS = $CPPFLAGS
 CFLAGS = $CFLAGS
@@ -114,4 +121,4 @@ LDFLAGS = $LDFLAGS
 CURL_CFLAGS = $CURL_CFLAGS
 CURL_LIBS = $CURL_LIBS
 EOT
-echo "init: $init, sensor: $sensor, enforcer: $enforcer, band: $band, prefix: $prefix"
+echo "init: $init, sensor: $sensor, enforcer: $enforcer, band: $band, rsyslog: $rsyslog, prefix: $prefix"

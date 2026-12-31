@@ -1,0 +1,29 @@
+# rsyslog: hand log lines of Traefik and Dovecot to hp-rsyslog.
+#
+# Copy to /etc/rsyslog.d/10-hp-rsyslog.conf and call the ruleset where these lines
+# arrive, before a "stop". Name the senders you trust: whoever can forge a line there
+# can have an address banned. UDP is easy to forge, prefer TCP. Example for Fluent Bit,
+# where the host name is the Kubernetes namespace:
+#
+#   if $inputname == "imtcp" and $fromhost-ip startswith "192.0.2." and
+#      ($hostname == "traefik" or $hostname == "dovecot") then call hp-rsyslog
+
+module(load="omprog")
+
+template(name="HpRsyslog" type="list" option.jsonf="on") {
+  property(outname="msg" name="msg" format="jsonf")
+  property(outname="ts" name="timegenerated" dateFormat="unixtimestamp" format="jsonf")
+}
+
+ruleset(name="hp-rsyslog") {
+  # The plugin decides exactly, this only keeps the rest away from it.
+  if ($msg contains "traefik: " and $msg contains "404") or
+     ($msg contains "-login: Info: " and ($msg contains "(auth_failed): " or
+      $msg contains "Info: Login: " or $msg contains "Info: Logged in: ")) then {
+    action(type="omprog" name="hp-rsyslog" binary="@libexecdir@/hp-rsyslog"
+           template="HpRsyslog" confirmMessages="on" confirmTimeout="15000"
+           # A queue of its own: a ban service that is down never holds up the logs.
+           queue.type="LinkedList" queue.size="20000" queue.timeoutEnqueue="0"
+           action.resumeRetryCount="-1" action.resumeInterval="10" action.resumeIntervalMax="60")
+  }
+}

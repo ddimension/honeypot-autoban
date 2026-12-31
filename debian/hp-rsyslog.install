@@ -1,0 +1,3 @@
+usr/libexec/hp-rsyslog
+etc/hp-rsyslog.conf
+usr/share/doc/hp-rsyslog/examples

@@ -16,8 +16,15 @@ Configuration (environment):
   HP_TTL_MAX        upper limit when it grows (default 2592000 = 30 days)
   HP_LISTEN         host:port (default 0.0.0.0:8080)
   HP_PUSH           1 = run the edge commands on each ban (default 0)
+  HP_RULES          rules file for counted events, default hp-band.rules
+  HP_RULE_BANS_MAX  bans by rules per hour, above that only logged (default 50)
+  HP_OK_DAYS        a source with a good login is spared by the rules this long (default 7)
 
-Endpoints: POST /hit, GET /banned.nft, GET /list (all with the header
+A hit without "kind" comes from a decoy port and bans at once. One with a "kind"
+(a failed login, an unknown web host) is counted and bans when a rule says so.
+"hp-band unban ADDRESS" on the same host lifts a ban.
+
+Endpoints: POST /hit, POST /unban (only from this host), GET /banned.nft, GET /list (all with the header
 X-HP-Token), GET /metrics and GET /healthz (open).
 
 /banned.nft has an ETag. A request with "If-None-Match: <etag>" and "X-HP-Wait:
@@ -30,6 +37,9 @@ STATE = os.environ.get("HP_STATE", "band_state.json")
 ALLOWLIST = os.environ.get("HP_ALLOWLIST", "allowlist.conf")
 EDGES = os.environ.get("HP_EDGES", "edges.conf")
 TOKEN = os.environ.get("HP_BAND_TOKEN", "")
+RULES = os.environ.get("HP_RULES", "hp-band.rules")
+RULE_BANS_MAX = int(os.environ.get("HP_RULE_BANS_MAX", "50"))
+OK_TTL = int(os.environ.get("HP_OK_DAYS", "7")) * 86400
 
 # --- Prometheus counters (kept in the state file across restarts) ---
 from collections import defaultdict
@@ -38,6 +48,8 @@ metrics = {
     "bans_by_port": defaultdict(int),  # (ver, site, dport) -> int
     "allow_skips": defaultdict(int),   # (ver, site) -> int
     "hits": defaultdict(int),          # (ver, site, dport) -> int
+    "rule_events": defaultdict(int),   # (kind, site) -> int
+    "rule_matches": defaultdict(int),  # (kind, count, limit, result) -> int
     "bad_token": 0,
     "bad_ip": 0,
 }
@@ -57,7 +69,12 @@ _waiting = 0
 # state["local"] = { "site|reporter": {"expiry": ts, "nets": [...]} }: own networks that
 # the sensors report (dynamic uplinks, delegated prefixes). Never banned.
 # The file also has "metrics": { name: count or [[label, ..., count], ...] }.
-state = {"v4": {}, "v6": {}, "local": {}}
+# state["ok"] = { key: expiry }: sources with a good login, spared by the rules.
+state = {"v4": {}, "v6": {}, "local": {}, "ok": {}}
+events = {}         # (rule number, key) -> [(ts, id), ...], only in memory
+EVENT_KEYS_MAX = 20000
+EVENTS_MAX = 1000   # per rule and source, also the highest limit of a rule
+rule_bans = []      # times of the bans by rules in the last hour
 LOCAL_TTL = 86400
 BODY_MAX = 65536
 # IPv6 starts with a /64 and widens when enough different subnets are banned at the
@@ -94,7 +111,37 @@ def load_edges():
         pass
     return edges
 
+def seconds(s):
+    m = re.fullmatch(r"([0-9]{1,8})([smhd]?)", s)
+    if not m or not int(m[1]):
+        raise ValueError(f"no duration: {s}")
+    return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+def load_rules():
+    """[(kind, count, limit, window, ban, mode), ...]. A line that is wrong stops the start:
+    it would be a protection that is silently missing."""
+    rules = []
+    try:
+        lines = open(RULES, encoding="utf-8").read().splitlines()
+    except FileNotFoundError:
+        return rules
+    for no, line in enumerate(lines, 1):
+        f = line.split("#", 1)[0].split()
+        if not f:
+            continue
+        try:
+            kind, count, limit, window, length, mode = f
+            limit = int(limit)
+            if (not re.fullmatch("[a-z0-9-]{1,32}", kind) or kind == "auth-ok" or not 0 < limit <= EVENTS_MAX
+                    or count not in ("events", "distinct") or mode not in ("observe", "ban")):
+                raise ValueError("see the comments in the file")
+            rules.append((kind, count, limit, seconds(window), seconds(length), mode))
+        except ValueError as e:
+            sys.exit(f"{RULES}, line {no}: {e}")
+    return rules
+
 ALLOW = load_allowlist()
+RULE_LIST = load_rules()
 EDGE_LIST = load_edges()
 
 def load_state():
@@ -102,7 +149,7 @@ def load_state():
     try:
         state = json.load(open(STATE, encoding="utf-8"))
         state.setdefault("v4", {}); state.setdefault("v6", {})
-        state.setdefault("local", {})
+        state.setdefault("local", {}); state.setdefault("ok", {})
     except FileNotFoundError:
         return
     try:
@@ -243,7 +290,71 @@ def push_edges(ver, key, ttl, setname):
         except Exception as e:
             log({"event": "push_error", "edge": name, "error": str(e)})
 
-def ban(ip, dport=None, site=None):
+def unban(ip):
+    """Lift every ban that covers the address and forget its events."""
+    addr = parse(ipaddress.ip_address, ip)
+    ver, gone = f"v{addr.version}", []
+    with _lock:
+        for k in [k for k in state[ver] if addr in ipaddress.ip_network(k)]:
+            del state[ver][k]
+            gone.append(k)
+        for e in [e for e in events if addr in ipaddress.ip_network(e[1])]:
+            del events[e]
+        if gone:
+            list_changed()
+            save_state()
+    log({"event": "unban", "src_ip": str(addr), "keys": gone})
+    return {"status": "ok", "unbanned": gone}
+
+def event(ip, kind, site, ident="", count=1, ts=None):
+    """Count an event of a service and ban the source if a rule is met."""
+    try:
+        ip = str(parse(ipaddress.ip_address, ip))
+    except ValueError:
+        metrics["bad_ip"] += 1
+        return {"status": "bad_ip"}
+    now = int(time.time())
+    metrics["rule_events"][(kind, site)] += 1
+    if allowed(ip):
+        return {"status": "allowlisted"}
+    # The time of the log line counts: a backlog after an outage is no burst.
+    ts = min(ts, now) if type(ts) is int else now
+    count = min(max(count, 1), EVENTS_MAX) if type(count) is int else 1
+    length = 0
+    with _lock:
+        _, key = key_for(ip)
+        if kind == "auth-ok":
+            if ts + OK_TTL > state["ok"].get(key, 0):
+                state["ok"][key] = ts + OK_TTL     # saved by expire_loop
+            return {"status": "ok"}
+        spared = state["ok"].get(key, 0) > now
+        for no, (k, what, limit, window, ttl, mode) in enumerate(RULE_LIST):
+            if k != kind or ts <= now - window:
+                continue
+            old = [e for e in events.pop((no, key), []) if e[0] > now - window]
+            if what == "distinct":
+                old = [e for e in old if e[1] != ident]
+                new = [(ts, ident)]
+            else:
+                new = [(ts, "")] * count
+            seen = (old + new)[-EVENTS_MAX:]
+            if len(seen) < limit:
+                while len(events) >= EVENT_KEYS_MAX:
+                    del events[next(iter(events))]     # the one without news for the longest time
+                events[(no, key)] = seen
+                continue
+            rule_bans[:] = [t for t in rule_bans if t > now - 3600]
+            result = ("spared" if spared else "observe" if mode == "observe" else
+                      "brake" if len(rule_bans) >= RULE_BANS_MAX else "ban")
+            metrics["rule_matches"][(kind, what, str(limit), result)] += 1
+            log({"event": "rule", "result": result, "key": key, "kind": kind, "count": what,
+                 "limit": limit, "window": window, "site": site})
+            if result == "ban":
+                rule_bans.append(now)
+                length = max(length, ttl)
+    return ban(ip, None, site, length) if length else {"status": "counted"}
+
+def ban(ip, dport=None, site=None, first_ttl=TTL):
     try:
         addr = parse(ipaddress.ip_address, ip)
         ver, ip = f"v{addr.version}", str(addr)
@@ -261,7 +372,7 @@ def ban(ip, dport=None, site=None):
         rec = state[ver].get(key)
         if rec:
             old = rec.get("ttl", TTL)
-            ttl = old
+            ttl = max(old, first_ttl)       # a short ban by a rule, then a decoy port
             if now - rec.get("grown", rec.get("first", 0)) >= GROW_AFTER:  # came back: ban longer
                 ttl = min(ttl * 2, TTL_MAX)
                 rec["grown"] = now
@@ -270,7 +381,7 @@ def ban(ip, dport=None, site=None):
             if changed:
                 rec["expiry"] = now + ttl
         else:
-            ttl, changed = TTL, True
+            ttl, changed = first_ttl, True
             if ver == "v6":  # merges a single /128 of the same /64
                 net = ipaddress.ip_network(key)
                 for k in [k for k in state[ver] if ipaddress.ip_network(k).subnet_of(net)]:
@@ -311,6 +422,12 @@ def render_metrics():
     add("hp_band_allow_skips_total", "Hits ignored because of the allowlist or own networks", "counter",
         [f'hp_band_allow_skips_total{{ver="{v}",site="{s}"}} {n}'
          for (v, s), n in sorted(metrics["allow_skips"].items())])
+    add("hp_band_rule_events_total", "Events reported by services", "counter",
+        [f'hp_band_rule_events_total{{kind="{k}",site="{s}"}} {n}'
+         for (k, s), n in sorted(metrics["rule_events"].items())])
+    add("hp_band_rule_matches_total", "Rules met, by what followed", "counter",
+        [f'hp_band_rule_matches_total{{kind="{k}",count="{c}",limit="{m}",result="{r}"}} {n}'
+         for (k, c, m, r), n in sorted(metrics["rule_matches"].items())])
     lines.append("# HELP hp_band_bad_requests_total Invalid hits")
     lines.append("# TYPE hp_band_bad_requests_total counter")
     lines.append(f'hp_band_bad_requests_total{{reason="bad_token"}} {metrics["bad_token"]}')
@@ -354,6 +471,10 @@ def expire_loop():
             for k in [k for k, r in state["local"].items() if r["expiry"] <= now]:
                 del state["local"][k]; changed = True
                 refresh_local()
+            for k in [k for k, t in state["ok"].items() if t <= now]:
+                del state["ok"][k]
+            for e in [e for e, seen in events.items() if max(seen)[0] <= now - RULE_LIST[e[0]][3]]:
+                del events[e]
             if changed or dump_metrics() != saved:   # hits that banned nobody count too
                 save_state()
                 saved = dump_metrics()
@@ -439,7 +560,7 @@ class H(BaseHTTPRequestHandler):
             self.rfile.readline(4)
 
     def do_POST(self):
-        if self.path != "/hit":
+        if self.path not in ("/hit", "/unban"):
             return self._send(404, b"not found\n")
         if not self._authorized():
             metrics["bad_token"] += 1
@@ -458,13 +579,55 @@ class H(BaseHTTPRequestHandler):
         if isinstance(hit.get("local_nets"), list):
             res = set_local(site, self.client_address[0], hit["local_nets"])
             return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
+        if self.path == "/unban":
+            # The sensors know the token too, but have no business here.
+            if self.client_address[0] != self.connection.getsockname()[0]:
+                return self._send(403, b"only from this host\n")
+            try:
+                res = unban(hit.get("src_ip"))
+            except ValueError:
+                return self._send(400, b"no address\n")
+            return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
         ip = hit.get("src_ip")
         if not ip:
             return self._send(400, b"no src_ip\n")
-        res = ban(ip, dport, site)
+        if "kind" in hit:
+            # never fall back to a ban at once
+            kind = re.sub(r"[^a-z0-9-]", "_", str(hit["kind"])[:32])
+            res = event(ip, kind, site, str(hit.get("id") or "")[:64], hit.get("count", 1), hit.get("ts"))
+        else:
+            res = ban(ip, dport, site)
         return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
 
+def unban_command(args):
+    import urllib.error, urllib.request
+    conf = dict(os.environ)
+    try:
+        for line in open(os.environ.get("HP_CONF", "/etc/hp-band.conf"), encoding="utf-8"):
+            k, eq, v = line.strip().partition("=")
+            if eq and not k.startswith("#"):
+                conf.setdefault(k, v.strip("'\""))
+    except OSError as e:
+        if not TOKEN:
+            sys.exit(f"hp-band: {e}")
+    host, _, port = conf.get("HP_LISTEN", "0.0.0.0:8080").rpartition(":")
+    host = "127.0.0.1" if host in ("", "0.0.0.0") else host
+    for ip in args:
+        req = urllib.request.Request(f"http://{host}:{port}/unban", json.dumps({"src_ip": ip}).encode(),
+                                     {"X-HP-Token": conf.get("HP_BAND_TOKEN", "")})
+        try:
+            gone = json.load(urllib.request.urlopen(req, timeout=10))["unbanned"]
+        except urllib.error.HTTPError as e:
+            sys.exit(f"hp-band: {ip}: {e.read().decode().strip()}")
+        except OSError as e:
+            sys.exit(f"hp-band: {e}")
+        print(f"{ip}: {'lifted ' + ', '.join(gone) if gone else 'was not banned'}")
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "unban":
+        return unban_command(sys.argv[2:])
+    if len(sys.argv) > 1:
+        sys.exit("usage: hp-band [unban ADDRESS...]")
     if not TOKEN:
         sys.exit("HP_BAND_TOKEN is not set")
     load_state()
@@ -474,7 +637,7 @@ def main():
     threading.Thread(target=expire_loop, daemon=True).start()
     srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), H)
     log({"event": "start", "listen": f"{host}:{port}", "allow_nets": len(ALLOW),
-         "edges": [n for n, _ in EDGE_LIST], "ttl": TTL, "push": PUSH})
+         "edges": [n for n, _ in EDGE_LIST], "ttl": TTL, "push": PUSH, "rules": len(RULE_LIST)})
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         srv.serve_forever()

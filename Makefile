@@ -30,6 +30,11 @@ BUILD += $(band-$(INIT))
 TARGETS += install-band install-band-$(INIT)
 endif
 
+ifeq ($(RSYSLOG),yes)
+BUILD += rsyslog/hp-rsyslog.rsyslog
+TARGETS += install-rsyslog
+endif
+
 all: $(BUILD)
 
 hp-sensor: hp-sensor.c
@@ -88,16 +93,27 @@ install-band-none:
 	$(CONF) band/hp-band.conf $(D)$(sysconfdir)/hp-band.conf
 	[ -e $(D)$(sysconfdir)/hp-band.allow ] || \
 		$(INSTALL) -m 644 band/hp-band.allow $(D)$(sysconfdir)/hp-band.allow
+	[ -e $(D)$(sysconfdir)/hp-band.rules ] || \
+		$(INSTALL) -m 644 band/hp-band.rules $(D)$(sysconfdir)/hp-band.rules
 
 install-band-systemd: install-band-none
 	$(INSTALL) -d $(D)$(unitdir)
 	$(INSTALL) -m 644 systemd/hp-band.service $(D)$(unitdir)/
 
+# rsyslog itself is only told to use it by hand, see the snippet.
+install-rsyslog:
+	$(INSTALL) -d $(D)$(libexecdir) $(D)$(sysconfdir) $(D)$(docdir)/hp-rsyslog/examples
+	$(INSTALL) -m 755 rsyslog/hp-rsyslog.py $(D)$(libexecdir)/hp-rsyslog
+	$(CONF) rsyslog/hp-rsyslog.conf $(D)$(sysconfdir)/hp-rsyslog.conf
+	$(INSTALL) -m 644 rsyslog/hp-rsyslog.rsyslog $(D)$(docdir)/hp-rsyslog/examples/10-hp-rsyslog.conf
+
 check:
 	python3 -I tests/test_band.py
+	python3 -I tests/test_rules.py
 
 clean:
-	rm -f hp-sensor hp-enforcer $(sensor-systemd) $(enforcer-systemd) $(band-systemd)
+	rm -f hp-sensor hp-enforcer $(sensor-systemd) $(enforcer-systemd) $(band-systemd) \
+		rsyslog/hp-rsyslog.rsyslog
 
 distclean: clean
 	rm -f config.mk
@@ -105,4 +121,4 @@ distclean: clean
 .PHONY: all install check clean distclean install-sensor install-enforcer \
 	install-sensor-openwrt install-enforcer-openwrt install-sensor-none \
 	install-enforcer-none install-sensor-systemd install-enforcer-systemd \
-	install-band install-band-none install-band-systemd
+	install-band install-band-none install-band-systemd install-rsyslog

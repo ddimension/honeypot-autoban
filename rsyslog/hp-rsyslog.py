@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""hp-rsyslog - rsyslog output plugin (omprog) that reports attacks on real services.
+
+rsyslog starts it and hands over the log lines of Traefik and Dovecot, one JSON object
+per line: {"msg": "...", "ts": "<unix time>"}. Unknown web hosts and failed logins
+go to hp-band, which counts them and decides (hp-band.rules). Standard library only.
+
+It speaks omprog's confirmation protocol: "OK" when a line is done, anything else
+makes rsyslog keep the line and repeat it, so nothing is lost while hp-band is down.
+
+Configuration (/etc/hp-rsyslog.conf or HP_CONF; KEY=VALUE):
+  HP_BAND_URL     e.g. http://ban.example.net:8080/hit
+  HP_BAND_TOKEN   shared token
+  HP_SITE         name of this site
+  HP_HOSTS        own web hosts, comma-separated, "*.example.net" covers all below it;
+                  a missing route there is no attack
+"""
+import hashlib, hmac, ipaddress, json, os, re, sys, syslog, urllib.error, urllib.request
+
+def load_conf(path):
+    conf = {}
+    for line in open(path, encoding="utf-8"):
+        k, eq, v = line.strip().partition("=")
+        if eq and not k.startswith("#"):
+            conf[k.strip()] = v.strip().strip("'\"")
+    return conf
+
+# Names, hosts and paths in a log line are written by the attacker. So the address is
+# only taken from where the service puts it, never from the first thing that looks like one.
+CLF = re.compile(r'([0-9a-fA-F.:]+) - .* 404 [0-9]+ "[^"]*" "[^"]*" [0-9]+ "-" "-" [0-9]+ms')
+LOGIN = re.compile(r'(?:\w{3} [ 0-9]\d [\d:]{8} )?(?:imap|pop3|submission|managesieve)-login: Info: (.*)')
+# the last one in the line; after it come only fields of Dovecot itself
+RIP = re.compile(r'(.*)>, (?:method=[\w-]+, )?rip=([0-9a-fA-F.:]+), lip=[0-9a-fA-F.:]+(?:, [^<>]*)?(?:, session=<[^<>]*>)?')
+
+def traefik(msg, own):
+    if msg.startswith("{"):
+        try:
+            e = json.loads(msg)
+        except ValueError:
+            return None
+        if e.get("RouterName") or e.get("DownstreamStatus") != 404 or "ClientAddr" not in e:
+            return None
+        host = str(e.get("RequestHost") or "").lower().rstrip(".")
+        if own(host):
+            return None
+        return str(e["ClientAddr"]).rpartition(":")[0].strip("[]"), "http-host", host, 1
+    m = CLF.fullmatch(msg)
+    return (m[1], "http-noroute", "", 1) if m else None
+
+def dovecot(msg):
+    m = LOGIN.fullmatch(msg)
+    if not m:
+        return None
+    what, sep, rest = m[1].partition("user=<")
+    m = RIP.fullmatch(rest)
+    if not sep or not m:
+        return None
+    user, ip = m[1].lower(), m[2]
+    if what.startswith(("Login: ", "Logged in: ")):
+        return ip, "auth-ok", user, 1
+    # not: temporary failures, scans without a login, broken TLS
+    n = re.search(r"\(auth failed, ([0-9]{1,6}) attempts", what)
+    return (ip, "auth-fail", user, int(n[1])) if n and what.rstrip().endswith("(auth_failed):") else None
+
+def analyse(msg, own=lambda host: False):
+    """(address, kind, name, count) or None"""
+    msg = msg.replace("\ufeff", "").strip()
+    app, _, rest = msg.partition(": ")
+    hit = traefik(rest, own) if app == "traefik" else dovecot(rest) if app == "dovecot" else None
+    if not hit:
+        return None
+    try:
+        a = ipaddress.ip_address(hit[0])
+    except ValueError:
+        return None
+    a = getattr(a, "ipv4_mapped", None) or a
+    # health checks and the own networks
+    return (str(a), *hit[1:]) if a.is_global else None
+
+def own_hosts(spec):
+    names = [h.strip().lower() for h in spec.split(",") if h.strip()]
+    exact = {h for h in names if not h.startswith("*.")}
+    below = tuple(h[1:] for h in names if h.startswith("*."))
+    return lambda host: host in exact or (bool(below) and host.endswith(below))
+
+class Reporter:
+    def __init__(self, conf):
+        self.url, self.token = conf["HP_BAND_URL"], conf["HP_BAND_TOKEN"]
+        self.site, self.own = conf.get("HP_SITE", ""), own_hosts(conf.get("HP_HOSTS", ""))
+        self.failing = False
+
+    def line(self, line):
+        """Handle one line of rsyslog, returns the answer."""
+        try:
+            e = json.loads(line)
+            hit = analyse(e["msg"], self.own)
+            ts = int(e["ts"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return "OK"     # will not get better by repeating it
+        if not hit:
+            return "OK"
+        ip, kind, name, count = hit
+        # hp-band only needs to tell the names apart, not to know them
+        ident = hmac.new(self.token.encode(), name.encode(), hashlib.sha256).hexdigest()[:16]
+        body = {"src_ip": ip, "site": self.site, "kind": kind, "id": ident, "count": count, "ts": ts}
+        req = urllib.request.Request(self.url, json.dumps(body).encode(), {"X-HP-Token": self.token})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+        except urllib.error.HTTPError as x:
+            if x.code == 400:
+                return "OK"
+            return self.fail(f"hp-band answers {x.code}")
+        except OSError as x:
+            return self.fail(str(x))
+        if self.failing:
+            self.failing = False
+            syslog.syslog(syslog.LOG_NOTICE, "hp-band is back")
+        return "OK"
+
+    def fail(self, why):
+        if not self.failing:    # once, rsyslog repeats the line for a long time
+            self.failing = True
+            syslog.syslog(syslog.LOG_ERR, f"report failed, rsyslog will repeat it: {why}")
+        return "Error: " + " ".join(why.split())
+
+def main():
+    syslog.openlog("hp-rsyslog", syslog.LOG_PID, syslog.LOG_DAEMON)
+    try:
+        rep = Reporter(load_conf(os.environ.get("HP_CONF", "/etc/hp-rsyslog.conf")))
+        if not rep.url or not rep.token:
+            raise KeyError("HP_BAND_URL or HP_BAND_TOKEN is empty")
+    except (OSError, KeyError) as e:
+        syslog.syslog(syslog.LOG_ERR, f"configuration: {e}")
+        sys.exit(f"hp-rsyslog: configuration: {e}")
+    print("OK", flush=True)
+    for line in sys.stdin.buffer:
+        print(rep.line(line.decode("utf-8", "replace")), flush=True)
+
+if __name__ == "__main__":
+    main()

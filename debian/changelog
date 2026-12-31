@@ -1,3 +1,13 @@
+honeypot-autoban (1.2.0-0~av1) trixie; urgency=medium
+
+  * hp-rsyslog: new plugin for rsyslog. Reports requests for unknown web hosts
+    (Traefik) and failed logins (Dovecot) from the logs.
+  * hp-band: counts such events and bans by the rules in /etc/hp-band.rules. All
+    rules only observe until you change them. Decoy ports work as before.
+  * hp-band unban ADDRESS lifts a ban.
+
+ -- Andre Valentin <avalentin@marcant.net>  Thu, 31 Dec 2026 23:00:00 +0100
+
 honeypot-autoban (1.1.1-0~av1) trixie; urgency=medium
 
   * hp-band: the Prometheus counters are kept in the state file and survive a

@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Environment=HP_STATE=/var/lib/hp-band/state.json HP_ALLOWLIST=@confdir@/hp-band.allow
+Environment=HP_STATE=/var/lib/hp-band/state.json HP_ALLOWLIST=@confdir@/hp-band.allow HP_RULES=@confdir@/hp-band.rules
 EnvironmentFile=@confdir@/hp-band.conf
 ExecStart=@sbindir@/hp-band
 Restart=on-failure

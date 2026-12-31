@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 -I tests/test_band.py
+      - run: python3 -I tests/test_rules.py
       - run: shellcheck -s dash -e SC3043,SC2034,SC2154,SC2016 hp-enforcer.in configure systemd/hp-local-nets.in
 
   build:
