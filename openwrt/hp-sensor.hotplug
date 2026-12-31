@@ -1,0 +1,12 @@
+#!/bin/sh
+# Report changed local addresses and prefixes. The reload restarts the sensor
+# only if the list really differs.
+
+case "$ACTION" in
+ifup|ifdown) ;;
+ifupdate) [ -n "$IFUPDATE_ADDRESSES$IFUPDATE_PREFIXES" ] || exit 0 ;;
+*) exit 0 ;;
+esac
+
+/etc/init.d/hp-sensor running && /etc/init.d/hp-sensor reload
+exit 0

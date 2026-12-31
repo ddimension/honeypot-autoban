@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""hp-band - central honeypot ban service.
+
+Takes hits from the sensors, checks them against the allowlist, keeps the ban
+list (IPv4 /32, IPv6 in steps /64 -> /56 -> /48, never across own networks) with
+timeouts that grow on repetition, and hands it out: the enforcers poll
+/banned.nft, and a command per edge can push each ban. Standard library only.
+
+Configuration (environment):
+  HP_BAND_TOKEN     shared token of sensors, enforcers and this service (required)
+  HP_STATE          state file (JSON), default band_state.json
+  HP_ALLOWLIST      allowlist file, default allowlist.conf
+  HP_EDGES          edges file for pushing, default edges.conf
+  HP_TTL            duration of a first ban in seconds (default 86400)
+  HP_TTL_MAX        upper limit when it grows (default 2592000 = 30 days)
+  HP_LISTEN         host:port (default 0.0.0.0:8080)
+  HP_PUSH           1 = run the edge commands on each ban (default 0)
+
+Endpoints: POST /hit, GET /banned.nft, GET /list (all with the header
+X-HP-Token), GET /metrics and GET /healthz (open).
+"""
+import hmac, ipaddress, json, os, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STATE = os.environ.get("HP_STATE", "band_state.json")
+ALLOWLIST = os.environ.get("HP_ALLOWLIST", "allowlist.conf")
+EDGES = os.environ.get("HP_EDGES", "edges.conf")
+TOKEN = os.environ.get("HP_BAND_TOKEN", "")
+
+# --- Prometheus counters (in memory) ---
+from collections import defaultdict
+metrics = {
+    "bans": defaultdict(int),          # (ver, site) -> int
+    "bans_by_port": defaultdict(int),  # (ver, site, dport) -> int
+    "allow_skips": defaultdict(int),   # (ver, site) -> int
+    "hits": defaultdict(int),          # (ver, site, dport) -> int
+    "bad_token": 0,
+    "bad_ip": 0,
+}
+TTL = int(os.environ.get("HP_TTL", "86400"))
+TTL_MAX = int(os.environ.get("HP_TTL_MAX", str(30 * 86400)))
+PUSH = os.environ.get("HP_PUSH", "0") == "1"
+
+_lock = threading.Lock()
+# state["v4"/"v6"] = { key: {"expiry": ts, "ttl": cur_ttl, "hits": n, "first": ts} }
+# state["local"] = { "site|reporter": {"expiry": ts, "nets": [...]} }: own networks that
+# the sensors report (dynamic uplinks, delegated prefixes). Never banned.
+state = {"v4": {}, "v6": {}, "local": {}}
+LOCAL_TTL = 86400
+BODY_MAX = 65536
+# IPv6 starts with a /64 and widens when enough different subnets are banned at the
+# same time (address rotation): (new prefix, subnet prefix, subnets needed)
+V6_WIDEN = ((56, 64, 2), (48, 56, 3))
+LOCAL_MAX = 64                      # networks per reporter
+LOCAL_MIN_PREFIX = {4: 16, 6: 32}   # anything larger is refused
+
+def log(obj):
+    obj["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def load_allowlist():
+    nets = []
+    try:
+        for line in open(ALLOWLIST, encoding="utf-8"):
+            line = line.split("#", 1)[0].strip()
+            if line:
+                nets.append(ipaddress.ip_network(line, strict=False))
+    except FileNotFoundError:
+        log({"event": "allowlist_missing", "path": ALLOWLIST})
+    return nets
+
+def load_edges():
+    edges = []
+    try:
+        for line in open(EDGES, encoding="utf-8"):
+            line = line.split("#", 1)[0].strip()
+            if "=" in line:
+                name, tmpl = line.split("=", 1)
+                edges.append((name.strip(), tmpl.strip()))
+    except FileNotFoundError:
+        pass
+    return edges
+
+ALLOW = load_allowlist()
+EDGE_LIST = load_edges()
+
+def load_state():
+    global state
+    try:
+        state = json.load(open(STATE, encoding="utf-8"))
+        state.setdefault("v4", {}); state.setdefault("v6", {})
+        state.setdefault("local", {})
+    except FileNotFoundError:
+        pass
+
+def save_state():
+    tmp = STATE + ".tmp"
+    json.dump(state, open(tmp, "w", encoding="utf-8"))
+    os.replace(tmp, STATE)
+
+def allowed(ip):
+    a = ipaddress.ip_address(ip)
+    return any(a in n for n in ALLOW + LOCAL)
+
+def key_for(ip):
+    """Key of the ban: IPv4 the address; IPv6 the range around it that is banned already,
+    else its /64 (only /128 if own networks are in there). Call with _lock held."""
+    a = ipaddress.ip_address(ip)
+    if a.version == 4:
+        return "v4", str(a)
+    for k in state["v6"]:
+        if a in ipaddress.ip_network(k):
+            return "v6", k
+    net = ipaddress.ip_network(f"{a}/64", strict=False)
+    return "v6", f"{a}/128" if overlaps_own(net) else str(net)
+
+def widen(key):
+    """Widen the IPv6 ban `key` if neighbouring subnets are banned too. Returns the key
+    that is valid then; the subnets are merged into it."""
+    for plen, sub, need in V6_WIDEN:
+        net = ipaddress.ip_network(key)
+        if net.prefixlen <= plen:
+            continue
+        wide = net.supernet(new_prefix=plen)
+        inside = [k for k in state["v6"] if ipaddress.ip_network(k).subnet_of(wide)]
+        subs = {ipaddress.ip_network(f"{k.split('/')[0]}/{sub}", strict=False) for k in inside}
+        if len(subs) < need or overlaps_own(wide):
+            continue
+        recs = [state["v6"].pop(k) for k in inside]
+        ttl = max(r["ttl"] for r in recs)
+        key = str(wide)
+        state["v6"][key] = {"expiry": int(time.time()) + ttl, "ttl": ttl,
+                            "hits": sum(r["hits"] for r in recs), "first": min(r["first"] for r in recs)}
+        log({"event": "widen", "key": key, "subnets": len(subs)})
+    return key
+
+def overlaps_own(net):
+    return any(net.version == n.version and net.overlaps(n) for n in ALLOW + LOCAL)
+
+LOCAL = []
+
+def refresh_local():
+    """Rebuild LOCAL and lift bans on own networks. Call with _lock held."""
+    global LOCAL
+    LOCAL = [ipaddress.ip_network(n) for r in state["local"].values() for n in r["nets"]]
+    for ver in ("v4", "v6"):
+        for k in [k for k in state[ver] if overlaps_own(ipaddress.ip_network(k))]:
+            del state[ver][k]
+            log({"event": "unban_own", "key": k})
+
+def set_local(site, peer, nets):
+    good, bad = [], []
+    for n in nets[:LOCAL_MAX]:
+        try:
+            if not isinstance(n, str):
+                raise ValueError("no string")
+            net = ipaddress.ip_network(n, strict=False)
+            ok = net.prefixlen >= LOCAL_MIN_PREFIX[net.version]
+        except (ValueError, TypeError):
+            ok = False
+        if ok:
+            good.append(str(net))
+        else:
+            bad.append(str(n)[:50])
+    good = sorted(set(good))
+    key = f"{site}|{peer}"
+    with _lock:
+        old = state["local"].get(key, {}).get("nets")
+        state["local"][key] = {"expiry": int(time.time()) + LOCAL_TTL, "nets": good}
+        refresh_local()
+        save_state()
+    if old != good or bad:
+        log({"event": "local_nets", "site": site, "peer": peer, "nets": good, "rejected": bad})
+    return {"status": "ok", "accepted": len(good), "rejected": len(bad)}
+
+def push_edges(ver, key, ttl, setname):
+    if not PUSH:
+        return
+    for name, tmpl in EDGE_LIST:
+        cmd = tmpl.format(ip=key, ver=ver, timeout=ttl, set=setname)
+        try:
+            r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                log({"event": "push_error", "edge": name, "rc": r.returncode, "err": r.stderr.strip()[:200]})
+        except Exception as e:
+            log({"event": "push_error", "edge": name, "error": str(e)})
+
+def ban(ip, dport=None, site=None):
+    try:
+        ver = f"v{ipaddress.ip_address(ip).version}"
+    except ValueError:
+        metrics["bad_ip"] += 1
+        return {"status": "bad_ip"}
+    metrics["hits"][(ver, site or "unknown", str(dport or 0))] += 1
+    if allowed(ip):
+        metrics["allow_skips"][(ver, site or "unknown")] += 1
+        log({"event": "allow_skip", "src_ip": ip, "dport": dport, "site": site})
+        return {"status": "allowlisted"}
+    now = int(time.time())
+    with _lock:
+        ver, key = key_for(ip)
+        rec = state[ver].get(key)
+        if rec:
+            ttl = min(rec.get("ttl", TTL) * 2, TTL_MAX)  # repeated: ban longer
+            rec.update(expiry=now + ttl, ttl=ttl, hits=rec.get("hits", 1) + 1)
+        else:
+            ttl = TTL
+            if ver == "v6":  # merges a single /128 of the same /64
+                net = ipaddress.ip_network(key)
+                for k in [k for k in state[ver] if ipaddress.ip_network(k).subnet_of(net)]:
+                    del state[ver][k]
+            state[ver][key] = {"expiry": now + ttl, "ttl": ttl, "hits": 1, "first": now}
+        if ver == "v6":
+            key = widen(key)
+            ttl = state[ver][key]["ttl"]
+        save_state()
+    push_edges(ver, key, ttl, "honeypot_banned" if ver == "v4" else "honeypot_banned6")
+    metrics["bans"][(ver, site or "unknown")] += 1
+    metrics["bans_by_port"][(ver, site or "unknown", str(dport or 0))] += 1
+    log({"event": "ban", "key": key, "ver": ver, "ttl": ttl, "dport": dport, "site": site})
+    return {"status": "banned", "key": key, "ttl": ttl}
+
+def render_metrics():
+    """Prometheus text format (OpenMetrics compatible)."""
+    now = int(time.time())
+    lines = []
+    def add(name, help_text, metric_type, samples):
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {metric_type}")
+        lines.extend(samples)
+    # Totals
+    add("hp_band_hits_total", "Hits received (before the allowlist)", "counter",
+        [f'hp_band_hits_total{{ver="{v}",site="{s}",dport="{p}"}} {n}'
+         for (v, s, p), n in sorted(metrics["hits"].items())])
+    add("hp_band_bans_total", "Bans (hits after the allowlist)", "counter",
+        [f'hp_band_bans_total{{ver="{v}",site="{s}"}} {n}'
+         for (v, s), n in sorted(metrics["bans"].items())])
+    add("hp_band_bans_by_port_total", "Bans per decoy port", "counter",
+        [f'hp_band_bans_by_port_total{{ver="{v}",site="{s}",dport="{p}"}} {n}'
+         for (v, s, p), n in sorted(metrics["bans_by_port"].items())])
+    add("hp_band_allow_skips_total", "Hits ignored because of the allowlist or own networks", "counter",
+        [f'hp_band_allow_skips_total{{ver="{v}",site="{s}"}} {n}'
+         for (v, s), n in sorted(metrics["allow_skips"].items())])
+    lines.append("# HELP hp_band_bad_requests_total Invalid hits")
+    lines.append("# TYPE hp_band_bad_requests_total counter")
+    lines.append(f'hp_band_bad_requests_total{{reason="bad_token"}} {metrics["bad_token"]}')
+    lines.append(f'hp_band_bad_requests_total{{reason="bad_ip"}} {metrics["bad_ip"]}')
+    # Gauges from the state
+    with _lock:
+        v4 = len(state.get("v4", {}))
+        v6 = len(state.get("v6", {}))
+        total_hits4 = sum(r.get("hits", 0) for r in state.get("v4", {}).values())
+        total_hits6 = sum(r.get("hits", 0) for r in state.get("v6", {}).values())
+    lines.append("# HELP hp_band_banned_current Entries in the ban list")
+    lines.append("# TYPE hp_band_banned_current gauge")
+    lines.append(f'hp_band_banned_current{{ver="v4"}} {v4}')
+    lines.append(f'hp_band_banned_current{{ver="v6"}} {v6}')
+    lines.append("# HELP hp_band_cumulative_hits_in_state Hits of the entries in the ban list")
+    lines.append("# TYPE hp_band_cumulative_hits_in_state gauge")
+    lines.append(f'hp_band_cumulative_hits_in_state{{ver="v4"}} {total_hits4}')
+    lines.append(f'hp_band_cumulative_hits_in_state{{ver="v6"}} {total_hits6}')
+    lines.append("# HELP hp_band_allowlist_nets Networks in the allowlist")
+    lines.append("# TYPE hp_band_allowlist_nets gauge")
+    lines.append(f'hp_band_allowlist_nets {len(ALLOW)}')
+    lines.append("# HELP hp_band_local_nets Own networks reported by sensors")
+    lines.append("# TYPE hp_band_local_nets gauge")
+    lines.append(f'hp_band_local_nets {len(LOCAL)}')
+    lines.append(f"# EOF")
+    return "\n".join(lines) + "\n"
+
+def expire_loop():
+    while True:
+        time.sleep(60)
+        now = int(time.time())
+        with _lock:
+            changed = False
+            for ver in ("v4", "v6"):
+                for k in [k for k, r in state[ver].items() if r["expiry"] <= now]:
+                    del state[ver][k]; changed = True
+            for k in [k for k, r in state["local"].items() if r["expiry"] <= now]:
+                del state["local"][k]; changed = True
+                refresh_local()
+            if changed:
+                save_state()
+
+def render_nft():
+    """The whole ban list as an nft script for the table `inet honeypot`."""
+    now = int(time.time())
+    out = [
+        "table inet honeypot {",
+        "    set honeypot_banned  { type ipv4_addr; flags interval, timeout; auto-merge; }",
+        "    set honeypot_banned6 { type ipv6_addr; flags interval, timeout; auto-merge; }",
+        "}",
+        "flush set inet honeypot honeypot_banned",
+        "flush set inet honeypot honeypot_banned6",
+    ]
+    for ver, setname in (("v4", "honeypot_banned"), ("v6", "honeypot_banned6")):
+        elems = []
+        for k, r in state[ver].items():
+            rem = r["expiry"] - now
+            if rem > 0:
+                elems.append(f"{k} timeout {rem}s")
+        if elems:
+            out.append(f"add element inet honeypot {setname} {{ {', '.join(elems)} }}")
+    return "\n".join(out) + "\n"
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, body=b"", ctype="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass  # we log JSON ourselves
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            return self._send(200, b"ok\n")
+        # Open, so that Prometheus needs no token: only counters.
+        if self.path == "/metrics":
+            return self._send(200, render_metrics().encode(), "text/plain; version=0.0.4")
+        if self.path in ("/list", "/list.json", "/banned.nft"):
+            if not self._authorized():
+                return self._send(403, b"forbidden\n")
+            with _lock:
+                if self.path == "/banned.nft":
+                    return self._send(200, render_nft().encode())
+                return self._send(200, json.dumps(state).encode(), "application/json")
+        return self._send(404, b"not found\n")
+
+    def _authorized(self):
+        return hmac.compare_digest(self.headers.get("X-HP-Token", "").encode(), TOKEN.encode())
+
+    def _body(self):
+        """Request body, also chunked."""
+        if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if not 0 <= n <= BODY_MAX:
+                raise ValueError("body size")
+            return self.rfile.read(n)
+        body = b""
+        while True:
+            n = int(self.rfile.readline(20).split(b";")[0], 16)
+            if n < 0 or len(body) + n > BODY_MAX:
+                raise ValueError("body size")
+            if n == 0:
+                self.rfile.readline(4)
+                return body
+            body += self.rfile.read(n)
+            self.rfile.readline(4)
+
+    def do_POST(self):
+        if self.path != "/hit":
+            return self._send(404, b"not found\n")
+        if not self._authorized():
+            metrics["bad_token"] += 1
+            return self._send(403, b"forbidden\n")
+        try:
+            hit = json.loads(self._body() or b"{}")
+        except ValueError:
+            return self._send(400, b"bad json\n")
+        if not isinstance(hit, dict):
+            return self._send(400, b"bad json\n")
+        if isinstance(hit.get("local_nets"), list):
+            res = set_local(str(hit.get("site") or "unknown")[:64], self.client_address[0], hit["local_nets"])
+            return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
+        ip = hit.get("src_ip")
+        if not ip:
+            return self._send(400, b"no src_ip\n")
+        res = ban(ip, hit.get("dport"), hit.get("site"))
+        return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
+
+def main():
+    if not TOKEN:
+        sys.exit("HP_BAND_TOKEN is not set")
+    load_state()
+    with _lock:
+        refresh_local()
+    host, _, port = os.environ.get("HP_LISTEN", "0.0.0.0:8080").rpartition(":")
+    threading.Thread(target=expire_loop, daemon=True).start()
+    srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), H)
+    log({"event": "start", "listen": f"{host}:{port}", "allow_nets": len(ALLOW),
+         "edges": [n for n, _ in EDGE_LIST], "ttl": TTL, "push": PUSH})
+    srv.serve_forever()
+
+if __name__ == "__main__":
+    main()

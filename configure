@@ -1,0 +1,117 @@
+#!/bin/sh
+# Small hand-written configure: writes config.mk for the Makefile.
+
+set -e
+
+prefix=/usr/local
+sbindir='$(prefix)/sbin'
+libexecdir='$(prefix)/libexec'
+sysconfdir=/etc
+unitdir='$(prefix)/lib/systemd/system'
+init=auto
+sensor=yes
+enforcer=yes
+band=no
+
+usage() {
+	cat <<-EOT
+		Usage: ./configure [OPTION]... [VAR=VALUE]...
+
+		  --prefix=DIR            [$prefix]
+		  --sbindir=DIR           [PREFIX/sbin]
+		  --libexecdir=DIR        [PREFIX/libexec]
+		  --sysconfdir=DIR        [$sysconfdir]
+		  --with-systemdunitdir=DIR  [PREFIX/lib/systemd/system]
+		  --with-init=TYPE        openwrt (UCI + procd), systemd or none [detect]
+		  --disable-sensor        do not build hp-sensor (which needs libcurl)
+		  --disable-enforcer      do not install hp-enforcer
+		  --enable-band           install hp-band, the central service (systemd or none)
+
+		Variables: CC CPPFLAGS CFLAGS LDFLAGS CURL_CFLAGS CURL_LIBS
+	EOT
+}
+
+die() { echo "configure: $*" >&2; exit 1; }
+
+for arg; do
+	val=${arg#*=}
+	case "$arg" in
+	--prefix=*) prefix=$val ;;
+	--sbindir=*) sbindir=$val ;;
+	--libexecdir=*) libexecdir=$val ;;
+	--sysconfdir=*) sysconfdir=$val ;;
+	--with-systemdunitdir=*) unitdir=$val ;;
+	--with-init=*) init=$val ;;
+	--enable-sensor) sensor=yes ;;
+	--disable-sensor) sensor=no ;;
+	--enable-enforcer) enforcer=yes ;;
+	--disable-enforcer) enforcer=no ;;
+	--enable-band) band=yes ;;
+	--disable-band) band=no ;;
+	-h|--help) usage; exit 0 ;;
+	CC=*) CC=$val ;;
+	CPPFLAGS=*) CPPFLAGS=$val ;;
+	CFLAGS=*) CFLAGS=$val ;;
+	LDFLAGS=*) LDFLAGS=$val ;;
+	CURL_CFLAGS=*) CURL_CFLAGS=$val ;;
+	CURL_LIBS=*) CURL_LIBS=$val ;;
+	*) die "unknown option $arg (see --help)" ;;
+	esac
+done
+
+if [ "$init" = auto ]; then
+	if [ -e /etc/openwrt_release ]; then
+		init=openwrt
+	elif [ -d /run/systemd/system ] || command -v systemctl >/dev/null; then
+		init=systemd
+	else
+		init=none
+	fi
+fi
+case "$init" in
+# On OpenWrt the init script writes this file from the UCI configuration.
+openwrt) confdir=/var/run ;;
+systemd|none) confdir=$sysconfdir ;;
+*) die "--with-init must be openwrt, systemd or none" ;;
+esac
+
+[ "$band" = no ] || [ "$init" != openwrt ] || die "hp-band is not meant for OpenWrt"
+
+if [ "$sensor" = yes ]; then
+	: "${CC:=cc}" "${CFLAGS=-O2 -g}"
+	if [ -z "$CURL_LIBS" ]; then
+		CURL_CFLAGS=$(pkg-config --cflags libcurl 2>/dev/null) || CURL_CFLAGS=
+		CURL_LIBS=$(pkg-config --libs libcurl 2>/dev/null) || CURL_LIBS=-lcurl
+	fi
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	cat >"$tmp/t.c" <<-EOT
+		#include <curl/curl.h>
+		int main(void) { return curl_multi_poll(0, 0, 0, 0, 0) + CURLOPT_PROTOCOLS_STR; }
+	EOT
+	# shellcheck disable=SC2086
+	$CC $CPPFLAGS $CFLAGS $CURL_CFLAGS -o "$tmp/t" "$tmp/t.c" $LDFLAGS $CURL_LIBS 2>"$tmp/log" || {
+		cat "$tmp/log" >&2
+		die "no working libcurl >= 7.85 (Debian: apt install gcc libcurl4-openssl-dev)"
+	}
+fi
+
+cat >config.mk <<EOT
+prefix = $prefix
+sbindir = $sbindir
+libexecdir = $libexecdir
+sysconfdir = $sysconfdir
+unitdir = $unitdir
+confdir = $confdir
+INIT = $init
+SENSOR = $sensor
+ENFORCER = $enforcer
+BAND = $band
+CC = $CC
+CPPFLAGS = $CPPFLAGS
+CFLAGS = $CFLAGS
+LDFLAGS = $LDFLAGS
+CURL_CFLAGS = $CURL_CFLAGS
+CURL_LIBS = $CURL_LIBS
+EOT
+echo "init: $init, sensor: $sensor, enforcer: $enforcer, band: $band, prefix: $prefix"

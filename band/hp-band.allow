@@ -1,0 +1,18 @@
+# Sources that hp-band never bans, one address or network per line.
+# Rather one line too many than locking out your own infrastructure: add your
+# management networks, monitoring, mail and DNS partners, SIP providers.
+# Read at start: systemctl restart hp-band
+
+#192.0.2.10/32        # admin
+#2001:db8:1::/48      # office
+
+# private, CGNAT, link-local, loopback
+10.0.0.0/8
+172.16.0.0/12
+192.168.0.0/16
+100.64.0.0/10
+169.254.0.0/16
+127.0.0.0/8
+::1/128
+fe80::/10
+fc00::/7

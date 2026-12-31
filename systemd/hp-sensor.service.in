@@ -1,0 +1,29 @@
+[Unit]
+Description=Honeypot sensor (decoy TCP ports)
+After=network-online.target
+Wants=network-online.target hp-local-nets.timer
+
+[Service]
+ExecStartPre=+@libexecdir@/hp-local-nets
+ExecStart=@sbindir@/hp-sensor ${CREDENTIALS_DIRECTORY}/hp-sensor.conf /run/hp-local-nets.conf
+LoadCredential=hp-sensor.conf:@confdir@/hp-sensor.conf
+Restart=on-failure
+RestartSec=30
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

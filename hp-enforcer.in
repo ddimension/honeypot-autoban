@@ -1,0 +1,214 @@
+#!/bin/sh
+# hp-enforcer - keep the ban list of a honeypot ban service in nftables.
+#
+#   setup     create the table (sets, allow rules, drop rules)
+#   run       poll the ban list forever (what the service runs)
+#   once      poll it once
+#   status    number of banned entries, and the rules with their counters
+#   teardown  remove the table
+#
+# The configuration is @confdir@/hp-enforcer.conf, KEY=VALUE.
+#
+# The table "inet honeypot" is our own, so a reload of the firewall leaves it
+# alone. While the ban service is unreachable the last list stays in place and
+# every entry still expires by its own timeout.
+
+CONF=@confdir@/hp-enforcer.conf
+TAG=hp-enforcer
+RUN=/var/run/hp-enforcer
+ALLOW4=
+ALLOW6=
+LAST=
+
+log() {
+	# Under systemd stderr is the journal already.
+	if [ -n "$JOURNAL_STREAM" ]; then
+		echo "$2" >&2
+	else
+		logger -s -t "$TAG" -p "daemon.$1" "$2"
+	fi
+}
+
+# Log a poll result only when it differs from the previous one.
+log_change() {
+	[ "$LAST" = "$2" ] && return
+	LAST=$2
+	log "$1" "$2"
+}
+
+add_allow() {
+	case "$1" in
+	*[!0-9a-fA-F:./]*|'') log warn "ignoring allow entry '$1'" ;;
+	*:*) ALLOW6="${ALLOW6:+$ALLOW6, }$1" ;;
+	*) ALLOW4="${ALLOW4:+$ALLOW4, }$1" ;;
+	esac
+}
+
+load_config() {
+	local key val allow
+
+	URL='' TOKEN='' CA='' NO_VALIDATE=0 INTERVAL=60 ACTION=drop allow=''
+	[ -r "$CONF" ] || { log err "cannot read $CONF"; return 1; }
+	while IFS='=' read -r key val; do
+		case "$key" in
+		HP_BAND_URL) URL=$val ;;
+		HP_BAND_TOKEN) TOKEN=$val ;;
+		HP_CA_FILE) CA=$val ;;
+		HP_NO_VALIDATE) NO_VALIDATE=$val ;;
+		HP_INTERVAL) INTERVAL=$val ;;
+		HP_ACTION) ACTION=$val ;;
+		HP_ALLOW) allow=$val ;;
+		esac
+	done <"$CONF"
+	for val in $(echo "$allow" | tr ',' ' '); do
+		add_allow "$val"
+	done
+
+	case "$URL" in
+	http://*|https://*) ;;
+	*) log err "HP_BAND_URL is not set to an http:// or https:// url"; return 1 ;;
+	esac
+	case "$URL$TOKEN$CA" in *[\"\\]*) log err "quotes and backslashes are not allowed"; return 1 ;; esac
+	case "$INTERVAL" in ''|*[!0-9]*) INTERVAL=60 ;; esac
+	[ "$INTERVAL" -ge 10 ] || INTERVAL=10
+}
+
+setup() {
+	local verdict allow4 allow6
+
+	case "$ACTION" in
+	drop) verdict=' drop' ;;
+	count) verdict= ;;
+	*) log err "action must be drop or count, not '$ACTION'"; return 1 ;;
+	esac
+
+	allow4=${ALLOW4:+"ip saddr { $ALLOW4 } accept"}
+	allow6=${ALLOW6:+"ip6 saddr { $ALLOW6 } accept"}
+
+	# One transaction; the leading declaration makes the delete always valid.
+	nft -f - <<-RULES
+		table inet honeypot {}
+		delete table inet honeypot
+		table inet honeypot {
+			set honeypot_banned { type ipv4_addr; flags interval, timeout; auto-merge; }
+			set honeypot_banned6 { type ipv6_addr; flags interval, timeout; auto-merge; }
+			chain prerouting {
+				type filter hook prerouting priority raw; policy accept;
+				$allow4
+				$allow6
+				ip saddr @honeypot_banned counter$verdict
+				ip6 saddr @honeypot_banned6 counter$verdict
+			}
+		}
+	RULES
+}
+
+# Turn the service's answer into our own nft script. The answer comes over the
+# network and nft runs as root, so it is never executed: only plain addresses
+# (v4 /16 or longer, v6 /32 or longer) with a timeout are taken from it.
+convert() {
+	awk '
+	function ok4(a,   p, o, i) {
+		if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 0
+		if (split(a, p, "/") == 2 && (p[2] < 16 || p[2] > 32)) return 0
+		split(p[1], o, ".")
+		for (i = 1; i <= 4; i++) if (o[i] > 255) return 0
+		return 1
+	}
+	function ok6(a,   p) {
+		if (a !~ /^[0-9a-fA-F:]*:[0-9a-fA-F:]*(\/[0-9]+)?$/) return 0
+		return !(split(a, p, "/") == 2 && (p[2] < 32 || p[2] > 128))
+	}
+	BEGIN {
+		print "flush set inet honeypot honeypot_banned"
+		print "flush set inet honeypot honeypot_banned6"
+	}
+	$1 == "flush" && $5 == "honeypot_banned" { valid = 1 }
+	$1 == "add" && $2 == "element" && ($5 == "honeypot_banned" || $5 == "honeypot_banned6") {
+		set = $5
+		sub(/^[^{]*[{]/, ""); sub(/[}][ \t\r]*$/, "")
+		n = split($0, e, ",")
+		out = ""
+		for (i = 1; i <= n; i++) {
+			m = split(e[i], f, " ")
+			if (m == 3 && f[2] == "timeout" && f[3] ~ /^[0-9]+s$/ && f[3] + 0 > 0 &&
+			    (set == "honeypot_banned" ? ok4(f[1]) : ok6(f[1])))
+				out = out (out == "" ? "" : ", ") f[1] " timeout " f[3]
+			else
+				bad++
+		}
+		if (out != "") print "add element inet honeypot " set " { " out " }"
+	}
+	END {
+		if (bad) print bad " invalid entries skipped" > "/dev/stderr"
+		exit !valid
+	}'
+}
+
+# The options go through stdin: a command line is visible to every user.
+curl_config() {
+	echo "url = \"$URL\""
+	[ -z "$TOKEN" ] || echo "header = \"X-HP-Token: $TOKEN\""
+	if [ "$NO_VALIDATE" = 1 ]; then
+		echo insecure
+	elif [ -n "$CA" ]; then
+		echo "cacert = \"$CA\""
+	fi
+}
+
+poll() {
+	local err
+
+	mkdir -p "$RUN" && chmod 700 "$RUN" || return 1
+
+	if ! curl_config | curl -q -K - -fsS --proto =http,https --max-time 15 \
+		--max-filesize 16777216 -o "$RUN/answer" 2>"$RUN/error"; then
+		log_change err "cannot fetch the ban list, keeping the current one: $(head -n 1 "$RUN/error")"
+		return 1
+	fi
+	if ! convert <"$RUN/answer" >"$RUN/load.nft" 2>"$RUN/skipped"; then
+		log_change err "the answer is not a ban list, keeping the current one"
+		return 1
+	fi
+	# Someone may have flushed the whole ruleset.
+	nft list chain inet honeypot prerouting >/dev/null 2>&1 || setup || return 1
+	if ! err=$(nft -f "$RUN/load.nft" 2>&1); then
+		log_change err "nft rejected the ban list: $(echo "$err" | head -n 1 | cut -c1-200)"
+		return 1
+	fi
+	log_change notice "ban list is up to date$(sed 's/^/, /' "$RUN/skipped")"
+}
+
+count() {
+	nft list set inet honeypot "$1" 2>/dev/null | grep -o expires | wc -l
+}
+
+case "$1" in
+setup|run|once) load_config || exit 1 ;;
+esac
+
+case "$1" in
+setup) setup ;;
+once) poll ;;
+run)
+	while :; do
+		poll
+		sleep "$INTERVAL"
+	done
+	;;
+status)
+	nft list chain inet honeypot prerouting 2>/dev/null || {
+		echo "not active"
+		exit 1
+	}
+	echo "banned: $(count honeypot_banned) IPv4, $(count honeypot_banned6) IPv6"
+	;;
+teardown)
+	nft delete table inet honeypot 2>/dev/null
+	rm -f "${RUN:?}"/*
+	;;
+*)
+	echo "usage: $0 setup|run|once|status|teardown" >&2
+	exit 2
+	;;
+esac

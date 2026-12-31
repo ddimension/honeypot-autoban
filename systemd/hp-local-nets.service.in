@@ -1,0 +1,6 @@
+[Unit]
+Description=Tell hp-sensor about changed local networks
+
+[Service]
+Type=oneshot
+ExecStart=@libexecdir@/hp-local-nets --restart

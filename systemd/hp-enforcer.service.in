@@ -1,0 +1,26 @@
+[Unit]
+Description=Apply the honeypot ban list to nftables
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=@sbindir@/hp-enforcer setup
+ExecStart=@sbindir@/hp-enforcer run
+ExecStopPost=@sbindir@/hp-enforcer teardown
+Restart=always
+RestartSec=30
+RuntimeDirectory=hp-enforcer
+RuntimeDirectoryMode=0700
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+
+[Install]
+WantedBy=multi-user.target

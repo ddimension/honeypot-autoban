@@ -1,0 +1,38 @@
+Source: honeypot-autoban
+Section: net
+Priority: optional
+Maintainer: Andre Valentin <avalentin@marcant.net>
+Build-Depends: debhelper-compat (= 13), libcurl4-openssl-dev, pkgconf, python3
+Standards-Version: 4.7.2
+Homepage: https://github.com/ddimension/honeypot-autoban
+Vcs-Git: https://github.com/ddimension/honeypot-autoban.git
+Vcs-Browser: https://github.com/ddimension/honeypot-autoban
+Rules-Requires-Root: no
+
+Package: hp-sensor
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, iproute2
+Recommends: ca-certificates
+Description: honeypot sensor with decoy TCP ports
+ Listens on decoy TCP ports, closes every connection at once and reports its
+ source address to a central ban service (hp-band).
+ .
+ The service is not enabled until you configure it in /etc/hp-sensor.conf.
+
+Package: hp-enforcer
+Architecture: all
+Depends: ${misc:Depends}, nftables, curl, bsdutils
+Description: apply a honeypot ban list to nftables
+ Polls the ban list of a central ban service (hp-band) and drops the listed
+ sources in an nftables table of its own, before connection tracking.
+ .
+ The service is not enabled until you configure it in /etc/hp-enforcer.conf.
+
+Package: hp-band
+Architecture: all
+Depends: ${misc:Depends}, python3
+Description: central honeypot ban service
+ Takes the hits of honeypot sensors, keeps the ban list with an allowlist and
+ growing timeouts, and hands it out to enforcers. Exports Prometheus metrics.
+ .
+ The service is not enabled until you configure it in /etc/hp-band.conf.

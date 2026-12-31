@@ -1,0 +1,29 @@
+[Unit]
+Description=Honeypot ban service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=HP_STATE=/var/lib/hp-band/state.json HP_ALLOWLIST=@confdir@/hp-band.allow
+EnvironmentFile=@confdir@/hp-band.conf
+ExecStart=@sbindir@/hp-band
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+StateDirectory=hp-band
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

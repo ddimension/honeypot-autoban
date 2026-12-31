@@ -1,0 +1,90 @@
+name: ci
+
+# Checks, and builds the Debian packages for amd64 and arm64. On main, a version
+# in debian/changelog that has no release yet becomes one: tag debian/<version>
+# (DEP-14), asset <source>__<dist>.tar. ddimension/debian_repository imports it,
+# told by repository_dispatch "release-import" (secret DEBIAN_REPOSITORY_TOKEN).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -I tests/test_band.py
+      - run: shellcheck -s dash -e SC3043,SC2034,SC2154,SC2016 hp-enforcer.in configure systemd/hp-local-nets.in
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-latest, opts: "" }
+          - { arch: arm64, os: ubuntu-24.04-arm, opts: "-B" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build packages
+        run: |
+          docker build -t build -f .github/ci/Dockerfile .github/ci
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+            build .github/ci/build-package.sh . out ${{ matrix.opts }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deb-*
+          path: dl
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(sed -n '1s/^\([^ ]*\) .*/\1/p' debian/changelog)
+          version=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' debian/changelog)
+          dist=$(sed -n '1s/^[^ ]* ([^)]*) \([a-z-]*\);.*/\1/p' debian/changelog)
+          tag="debian/$(echo "$version" | tr ':~' '%_')"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists, version unchanged: nothing to release"; exit 0
+          fi
+          mkdir "${name}__$dist"
+          # sources and "all" packages come from amd64 only
+          cp dl/deb-amd64/* dl/deb-arm64/*_arm64.* "${name}__$dist/"
+          tar -cf "${name}__$dist.tar" "${name}__$dist"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$version ($dist)" \
+            --notes "Debian packages $version for $dist, built from $GITHUB_SHA. Published by ddimension/debian_repository." \
+            "${name}__$dist.tar"
+          echo "released=1" >> "$GITHUB_ENV"
+      - name: Tell debian_repository
+        if: env.released == '1'
+        env:
+          GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::DEBIAN_REPOSITORY_TOKEN not set: run the import workflow of debian_repository by hand"; exit 1
+          fi
+          gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY"

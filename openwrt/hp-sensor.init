@@ -1,0 +1,118 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/sbin/hp-sensor
+CONF=/var/run/hp-sensor.conf
+CAPS=/etc/capabilities/hp-sensor.json
+
+add_port() { ports="${ports:+$ports,}$1"; }
+
+add_net() {
+	case ",$nets," in *",$1,"*) return ;; esac
+	case "$1" in
+	127.*|169.254.*|::1/*|[fF][eE]80:*) ;;
+	*) nets="${nets:+$nets,}$1" ;;
+	esac
+}
+
+# "address/mask" of every element of a list in the interface status. With
+# "host" only the address itself.
+add_list() {
+	local addr mask line
+
+	for line in $(jsonfilter -s "$status" -e "@['$1'][*]" | tr -d ' \t'); do
+		addr=$(jsonfilter -s "$line" -e '@.address')
+		mask=$(jsonfilter -s "$line" -e '@.mask')
+		[ -n "$addr" ] && [ -n "$mask" ] || continue
+		[ "$2" = host ] && case "$addr" in *:*) mask=128 ;; *) mask=32 ;; esac
+		add_net "$addr/$mask"
+	done
+}
+
+# Everything that is ours: delegated prefixes as a whole, the networks of the
+# interfaces, but only our own address where the default route points to: the
+# neighbours there are strangers.
+add_local_nets() {
+	local obj status scope4 scope6
+
+	for obj in $(ubus list 'network.interface.*'); do
+		status=$(ubus call "$obj" status) || continue
+		[ "$(jsonfilter -s "$status" -e '@.up')" = true ] || continue
+		scope4=net
+		scope6=net
+		[ -n "$(jsonfilter -s "$status" -e "@.route[@.target='0.0.0.0' && @.mask=0].mask" \
+			-e "@.inactive.route[@.target='0.0.0.0' && @.mask=0].mask")" ] && scope4=host
+		[ -n "$(jsonfilter -s "$status" -e "@.route[@.target='::' && @.mask=0].mask" \
+			-e "@.inactive.route[@.target='::' && @.mask=0].mask")" ] && scope6=host
+		add_list ipv6-prefix
+		add_list ipv4-address "$scope4"
+		add_list ipv6-address "$scope6"
+	done
+}
+
+start_service() {
+	local enabled site url token ca no_validate report_local ports nets
+
+	config_load hp-sensor
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = 1 ] || return 0
+	config_get site main site
+	config_get url main url
+	config_get token main token
+	config_get ca main ca_file
+	config_get_bool no_validate main no_validate 0
+	config_list_foreach main port add_port
+	config_list_foreach main local_net add_net
+	config_get_bool report_local main report_local 1
+	[ "$report_local" = 1 ] && [ -n "$url" ] && add_local_nets
+	# Without ports the own networks alone are reported.
+	[ -n "$ports" ] || [ -n "$nets" -a -n "$url" ] || {
+		logger -t hp-sensor -p daemon.err "enabled, but no port is set"
+		return 1
+	}
+
+	# The token goes through a file, not through the command line.
+	rm -f "$CONF"
+	( umask 077; cat >"$CONF" ) <<-EOT
+		HP_PORTS=$ports
+		HP_SITE=$site
+		HP_BAND_URL=$url
+		HP_BAND_TOKEN=$token
+		HP_CA_FILE=$ca
+		HP_NO_VALIDATE=$no_validate
+		HP_LOCAL_NETS=$nets
+	EOT
+
+	procd_open_instance
+	procd_set_param command "$PROG" "$CONF"
+	procd_set_param file "$CONF"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 30 0
+	[ -x /sbin/ujail ] && [ -e "$CAPS" ] && {
+		chown hp-sensor:hp-sensor "$CONF"
+		procd_add_jail hp-sensor
+		procd_add_jail_mount "$CONF" /etc/resolv.conf /etc/hosts
+		case "$url" in
+		https:*)
+			procd_add_jail_mount "${ca:-/etc/ssl/certs}"
+			;;
+		esac
+		procd_set_param capabilities "$CAPS"
+		procd_set_param user hp-sensor
+		procd_set_param group hp-sensor
+		procd_set_param no_new_privs 1
+	}
+	procd_close_instance
+}
+
+service_stopped() {
+	rm -f "$CONF"
+}
+
+service_triggers() {
+	procd_add_reload_trigger hp-sensor
+}

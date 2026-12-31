@@ -1,0 +1,36 @@
+#!/bin/sh
+# Write this host's own networks to /run/hp-local-nets.conf for hp-sensor; with
+# --restart restart the sensor if they changed.
+#
+# These are the networks of the interfaces, but only our own address where a
+# default route points to (the neighbours there are strangers), and the
+# prefixes delegated by DHCPv6. systemd-networkd and dhcpcd mark those with an
+# "unreachable" route of protocol dhcp.
+
+CONF=@confdir@/hp-sensor.conf
+OUT=/run/hp-local-nets.conf
+
+addresses() { # -4|-6, host mask
+	upstream=$(ip "$1" route show table all default |
+		sed -n 's/.* dev \([^ ]*\).*/\1/p' | tr '\n' ' ')
+	ip -o "$1" addr show scope global | awk -v up=" $upstream" -v host="$2" '{
+		split($4, a, "/")
+		print a[1] "/" (a[2] == "" || index(up, " " $2 " ") ? host : a[2])
+	}'
+}
+
+nets=
+if ! grep -q '^HP_REPORT_LOCAL=0' "$CONF"; then
+	nets=$({
+		addresses -4 32
+		addresses -6 128
+		ip -6 route show table all type unreachable proto dhcp |
+			awk '$1 == "unreachable" && $2 ~ /\// { print $2 }'
+	} | sort -u | paste -sd, -)
+fi
+
+new="HP_LOCAL_NETS=$nets"
+[ -e "$OUT" ] && [ "$(cat "$OUT")" = "$new" ] && exit 0
+umask 022
+echo "$new" >"$OUT.new" && mv "$OUT.new" "$OUT" || exit 1
+[ "$1" != --restart ] || systemctl try-restart hp-sensor.service

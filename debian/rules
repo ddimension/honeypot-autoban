@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/buildtools.mk
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	./configure --prefix=/usr --with-init=systemd --enable-band \
+		CC="$(CC)" CFLAGS="$$(dpkg-buildflags --get CFLAGS)" \
+		CPPFLAGS="$$(dpkg-buildflags --get CPPFLAGS)" \
+		LDFLAGS="$$(dpkg-buildflags --get LDFLAGS)"
+
+override_dh_auto_test:
+	$(MAKE) check
+
+# The configuration files hold the token.
+execute_after_dh_fixperms:
+	find debian/hp-*/etc -name 'hp-*.conf' -exec chmod 600 {} +
+
+# Not enabled on installation; an upgrade restarts what is enabled.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable

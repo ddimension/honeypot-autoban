@@ -1,0 +1,5 @@
+usr/sbin/hp-sensor
+usr/libexec/hp-local-nets
+usr/lib/systemd/system/hp-sensor.service
+usr/lib/systemd/system/hp-local-nets.*
+etc/hp-sensor.conf
