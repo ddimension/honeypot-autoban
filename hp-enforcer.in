@@ -112,12 +112,22 @@ convert() {
 		if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 0
 		if (split(a, p, "/") == 2 && (p[2] < 16 || p[2] > 32)) return 0
 		split(p[1], o, ".")
-		for (i = 1; i <= 4; i++) if (o[i] > 255) return 0
+		for (i = 1; i <= 4; i++) if (o[i] > 255 || o[i] ~ /^0./) return 0
 		return 1
 	}
-	function ok6(a,   p) {
+	# one bad address would make nft refuse the whole list
+	function ok6(a,   p, g, i, n, used, short) {
 		if (a !~ /^[0-9a-fA-F:]*:[0-9a-fA-F:]*(\/[0-9]+)?$/) return 0
-		return !(split(a, p, "/") == 2 && (p[2] < 32 || p[2] > 128))
+		if (split(a, p, "/") == 2 && (p[2] < 32 || p[2] > 128)) return 0
+		a = p[1]
+		if (a ~ /:::/ || a ~ /::.*::/ || a ~ /^:[^:]/ || a ~ /[^:]:$/) return 0
+		short = (a ~ /::/)
+		n = split(a, g, ":")
+		for (i = 1; i <= n; i++) {
+			if (length(g[i]) > 4) return 0
+			if (g[i] != "") used++
+		}
+		return short ? used < 8 : used == 8
 	}
 	BEGIN {
 		print "flush set inet honeypot honeypot_banned"
@@ -128,16 +138,17 @@ convert() {
 		set = $5
 		sub(/^[^{]*[{]/, ""); sub(/[}][ \t\r]*$/, "")
 		n = split($0, e, ",")
-		out = ""
+		sep = "add element inet honeypot " set " { "
 		for (i = 1; i <= n; i++) {
 			m = split(e[i], f, " ")
 			if (m == 3 && f[2] == "timeout" && f[3] ~ /^[0-9]+s$/ && f[3] + 0 > 0 &&
-			    (set == "honeypot_banned" ? ok4(f[1]) : ok6(f[1])))
-				out = out (out == "" ? "" : ", ") f[1] " timeout " f[3]
-			else
+			    (set == "honeypot_banned" ? ok4(f[1]) : ok6(f[1]))) {
+				printf "%s%s timeout %s", sep, f[1], f[3]
+				sep = ", "
+			} else
 				bad++
 		}
-		if (out != "") print "add element inet honeypot " set " { " out " }"
+		if (sep == ", ") print " }"
 	}
 	END {
 		if (bad) print bad " invalid entries skipped" > "/dev/stderr"

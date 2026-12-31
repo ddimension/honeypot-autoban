@@ -1,3 +1,13 @@
+honeypot-autoban (1.0.1-0~av1) trixie; urgency=high
+
+  * hp-band: refuse IPv6 scope ids and non-string addresses. With HP_PUSH=1 a
+    holder of the token could run shell commands through them.
+  * hp-band: a ban doubles at most once an hour, not with every connection.
+  * hp-band: clean the site and port before they become metric labels.
+  * hp-enforcer: linear run time with long lists, stricter address check.
+
+ -- Andre Valentin <avalentin@marcant.net>  Thu, 31 Dec 2026 09:00:00 +0100
+
 honeypot-autoban (1.0.0-0~av1) trixie; urgency=medium
 
   * Initial packages: hp-sensor, hp-enforcer, hp-band.

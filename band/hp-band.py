@@ -19,7 +19,7 @@ Configuration (environment):
 Endpoints: POST /hit, GET /banned.nft, GET /list (all with the header
 X-HP-Token), GET /metrics and GET /healthz (open).
 """
-import hmac, ipaddress, json, os, subprocess, sys, threading, time
+import hmac, ipaddress, json, os, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = os.environ.get("HP_STATE", "band_state.json")
@@ -40,6 +40,7 @@ metrics = {
 TTL = int(os.environ.get("HP_TTL", "86400"))
 TTL_MAX = int(os.environ.get("HP_TTL_MAX", str(30 * 86400)))
 PUSH = os.environ.get("HP_PUSH", "0") == "1"
+GROW_AFTER = 3600   # a ban doubles at most once in this time, not per connection of a scan
 
 _lock = threading.Lock()
 # state["v4"/"v6"] = { key: {"expiry": ts, "ttl": cur_ttl, "hits": n, "first": ts} }
@@ -99,6 +100,13 @@ def save_state():
     json.dump(state, open(tmp, "w", encoding="utf-8"))
     os.replace(tmp, STATE)
 
+def parse(kind, s):
+    """ipaddress object of the string `s`. Refuses integers and IPv6 scope ids ("%..."):
+    their text is free, and it would end up in the ban list and in the push commands."""
+    if not isinstance(s, str) or "%" in s:
+        raise ValueError("no plain address")
+    return kind(s, strict=False) if kind is ipaddress.ip_network else kind(s)
+
 def allowed(ip):
     a = ipaddress.ip_address(ip)
     return any(a in n for n in ALLOW + LOCAL)
@@ -131,7 +139,8 @@ def widen(key):
         ttl = max(r["ttl"] for r in recs)
         key = str(wide)
         state["v6"][key] = {"expiry": int(time.time()) + ttl, "ttl": ttl,
-                            "hits": sum(r["hits"] for r in recs), "first": min(r["first"] for r in recs)}
+                            "hits": sum(r["hits"] for r in recs), "first": min(r["first"] for r in recs),
+                            "grown": max(r.get("grown", r["first"]) for r in recs)}
         log({"event": "widen", "key": key, "subnets": len(subs)})
     return key
 
@@ -153,9 +162,7 @@ def set_local(site, peer, nets):
     good, bad = [], []
     for n in nets[:LOCAL_MAX]:
         try:
-            if not isinstance(n, str):
-                raise ValueError("no string")
-            net = ipaddress.ip_network(n, strict=False)
+            net = parse(ipaddress.ip_network, n)
             ok = net.prefixlen >= LOCAL_MIN_PREFIX[net.version]
         except (ValueError, TypeError):
             ok = False
@@ -188,7 +195,8 @@ def push_edges(ver, key, ttl, setname):
 
 def ban(ip, dport=None, site=None):
     try:
-        ver = f"v{ipaddress.ip_address(ip).version}"
+        addr = parse(ipaddress.ip_address, ip)
+        ver, ip = f"v{addr.version}", str(addr)
     except ValueError:
         metrics["bad_ip"] += 1
         return {"status": "bad_ip"}
@@ -202,7 +210,10 @@ def ban(ip, dport=None, site=None):
         ver, key = key_for(ip)
         rec = state[ver].get(key)
         if rec:
-            ttl = min(rec.get("ttl", TTL) * 2, TTL_MAX)  # repeated: ban longer
+            ttl = rec.get("ttl", TTL)
+            if now - rec.get("grown", rec.get("first", 0)) >= GROW_AFTER:  # came back: ban longer
+                ttl = min(ttl * 2, TTL_MAX)
+                rec["grown"] = now
             rec.update(expiry=now + ttl, ttl=ttl, hits=rec.get("hits", 1) + 1)
         else:
             ttl = TTL
@@ -210,7 +221,7 @@ def ban(ip, dport=None, site=None):
                 net = ipaddress.ip_network(key)
                 for k in [k for k in state[ver] if ipaddress.ip_network(k).subnet_of(net)]:
                     del state[ver][k]
-            state[ver][key] = {"expiry": now + ttl, "ttl": ttl, "hits": 1, "first": now}
+            state[ver][key] = {"expiry": now + ttl, "ttl": ttl, "hits": 1, "first": now, "grown": now}
         if ver == "v6":
             key = widen(key)
             ttl = state[ver][key]["ttl"]
@@ -364,13 +375,18 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, b"bad json\n")
         if not isinstance(hit, dict):
             return self._send(400, b"bad json\n")
+        # both become labels in /metrics
+        site = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(hit.get("site") or "unknown")[:64])
+        dport = hit.get("dport")
+        if type(dport) is not int or not 0 < dport < 65536:
+            dport = 0
         if isinstance(hit.get("local_nets"), list):
-            res = set_local(str(hit.get("site") or "unknown")[:64], self.client_address[0], hit["local_nets"])
+            res = set_local(site, self.client_address[0], hit["local_nets"])
             return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
         ip = hit.get("src_ip")
         if not ip:
             return self._send(400, b"no src_ip\n")
-        res = ban(ip, hit.get("dport"), hit.get("site"))
+        res = ban(ip, dport, site)
         return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
 
 def main():

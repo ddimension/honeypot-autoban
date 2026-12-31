@@ -68,7 +68,8 @@ editor /etc/hp-band.conf /etc/hp-band.allow     # token; own networks
 systemctl enable --now hp-band
 ```
 
-- A first hit bans for a day, every repetition doubles that, up to 30 days.
+- A first hit bans for a day, coming back doubles that, at most once an hour,
+  up to 30 days.
 - IPv4 bans are single addresses. IPv6 starts with the /64, becomes the /56 when
   two of its /64 are banned at the same time, and the /48 with three of its /56.
 - Networks in `hp-band.allow` and those the sensors report are never banned, also
