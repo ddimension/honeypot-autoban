@@ -3,8 +3,9 @@
 
 Takes hits from the sensors, checks them against the allowlist, keeps the ban
 list (IPv4 /32, IPv6 in steps /64 -> /56 -> /48, never across own networks) with
-timeouts that grow on repetition, and hands it out: the enforcers poll
-/banned.nft, and a command per edge can push each ban. Standard library only.
+timeouts that grow on repetition, and hands it out: the enforcers fetch
+/banned.nft and are held there until it changes (long polling), and a command per
+edge can push each ban. Standard library only.
 
 Configuration (environment):
   HP_BAND_TOKEN     shared token of sensors, enforcers and this service (required)
@@ -18,6 +19,9 @@ Configuration (environment):
 
 Endpoints: POST /hit, GET /banned.nft, GET /list (all with the header
 X-HP-Token), GET /metrics and GET /healthz (open).
+
+/banned.nft has an ETag. A request with "If-None-Match: <etag>" and "X-HP-Wait:
+<seconds>" (at most 50) is answered when the list changes, or with 304 after that time.
 """
 import hmac, ipaddress, json, os, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +47,12 @@ PUSH = os.environ.get("HP_PUSH", "0") == "1"
 GROW_AFTER = 3600   # a ban doubles at most once in this time, not per connection of a scan
 
 _lock = threading.Lock()
+_changed = threading.Condition(_lock)   # the ban list has a new version
+WAIT_MAX = 50           # below the usual 60 s idle timeout of proxies
+EXTEND_MIN = 60         # an extension by less than this is not worth a new version
+_boot = os.urandom(6).hex()
+_version = 0
+_waiting = 0
 # state["v4"/"v6"] = { key: {"expiry": ts, "ttl": cur_ttl, "hits": n, "first": ts} }
 # state["local"] = { "site|reporter": {"expiry": ts, "nets": [...]} }: own networks that
 # the sensors report (dynamic uplinks, delegated prefixes). Never banned.
@@ -94,6 +104,28 @@ def load_state():
         state.setdefault("local", {})
     except FileNotFoundError:
         pass
+
+def etag():
+    return f"{_boot}-{_version}"
+
+def list_changed():
+    """Wake the waiting enforcers. Call with _lock held."""
+    global _version
+    _version += 1
+    _changed.notify_all()
+
+def banned_nft(have, wait):
+    """(etag, list) as soon as the version differs from `have`, (etag, None) if it is
+    still the same after `wait` seconds."""
+    global _waiting
+    with _changed:
+        if have == etag() and wait > 0:
+            _waiting += 1
+            try:
+                _changed.wait_for(lambda: have != etag(), wait)
+            finally:
+                _waiting -= 1
+        return etag(), None if have == etag() else render_nft()
 
 def save_state():
     tmp = STATE + ".tmp"
@@ -157,6 +189,7 @@ def refresh_local():
         for k in [k for k in state[ver] if overlaps_own(ipaddress.ip_network(k))]:
             del state[ver][k]
             log({"event": "unban_own", "key": k})
+            list_changed()
 
 def set_local(site, peer, nets):
     good, bad = [], []
@@ -210,21 +243,29 @@ def ban(ip, dport=None, site=None):
         ver, key = key_for(ip)
         rec = state[ver].get(key)
         if rec:
-            ttl = rec.get("ttl", TTL)
+            old = rec.get("ttl", TTL)
+            ttl = old
             if now - rec.get("grown", rec.get("first", 0)) >= GROW_AFTER:  # came back: ban longer
                 ttl = min(ttl * 2, TTL_MAX)
                 rec["grown"] = now
-            rec.update(expiry=now + ttl, ttl=ttl, hits=rec.get("hits", 1) + 1)
+            rec.update(ttl=ttl, hits=rec.get("hits", 1) + 1)
+            changed = ttl != old or now + ttl - rec["expiry"] >= EXTEND_MIN
+            if changed:
+                rec["expiry"] = now + ttl
         else:
-            ttl = TTL
+            ttl, changed = TTL, True
             if ver == "v6":  # merges a single /128 of the same /64
                 net = ipaddress.ip_network(key)
                 for k in [k for k in state[ver] if ipaddress.ip_network(k).subnet_of(net)]:
                     del state[ver][k]
             state[ver][key] = {"expiry": now + ttl, "ttl": ttl, "hits": 1, "first": now, "grown": now}
         if ver == "v6":
-            key = widen(key)
+            wide = widen(key)
+            changed = changed or wide != key
+            key = wide
             ttl = state[ver][key]["ttl"]
+        if changed:
+            list_changed()
         save_state()
     push_edges(ver, key, ttl, "honeypot_banned" if ver == "v4" else "honeypot_banned6")
     metrics["bans"][(ver, site or "unknown")] += 1
@@ -277,6 +318,9 @@ def render_metrics():
     lines.append("# HELP hp_band_local_nets Own networks reported by sensors")
     lines.append("# TYPE hp_band_local_nets gauge")
     lines.append(f'hp_band_local_nets {len(LOCAL)}')
+    lines.append("# HELP hp_band_waiting_enforcers Enforcers held until the ban list changes")
+    lines.append("# TYPE hp_band_waiting_enforcers gauge")
+    lines.append(f'hp_band_waiting_enforcers {_waiting}')
     lines.append(f"# EOF")
     return "\n".join(lines) + "\n"
 
@@ -317,12 +361,18 @@ def render_nft():
     return "\n".join(out) + "\n"
 
 class H(BaseHTTPRequestHandler):
-    def _send(self, code, body=b"", ctype="text/plain"):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def _send(self, code, body=b"", ctype="text/plain", tag=None):
+        try:
+            self.send_response(code)
+            if tag:
+                self.send_header("ETag", f'"{tag}"')
+            if code != 304:
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            pass  # gone while it waited
 
     def log_message(self, *a):
         pass  # we log JSON ourselves
@@ -336,10 +386,16 @@ class H(BaseHTTPRequestHandler):
         if self.path in ("/list", "/list.json", "/banned.nft"):
             if not self._authorized():
                 return self._send(403, b"forbidden\n")
+            if self.path == "/banned.nft":
+                wait = self.headers.get("X-HP-Wait", "0")
+                wait = min(int(wait), WAIT_MAX) if re.fullmatch("[0-9]{1,4}", wait) else 0
+                tag, nft = banned_nft(self.headers.get("If-None-Match", "").strip('" '), wait)
+                if nft is None:
+                    return self._send(304, tag=tag)
+                return self._send(200, nft.encode(), tag=tag)
             with _lock:
-                if self.path == "/banned.nft":
-                    return self._send(200, render_nft().encode())
-                return self._send(200, json.dumps(state).encode(), "application/json")
+                body = json.dumps(state).encode()
+            return self._send(200, body, "application/json")
         return self._send(404, b"not found\n")
 
     def _authorized(self):

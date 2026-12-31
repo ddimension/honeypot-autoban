@@ -45,5 +45,22 @@ b.TOKEN="t"; srv=b.ThreadingHTTPServer(("127.0.0.1",0),b.H); threading.Thread(ta
 def post(o): return j.load(urllib.request.urlopen(urllib.request.Request(u+"/hit",j.dumps(o).encode(),{"X-HP-Token":"t"}),timeout=5))
 eq(post({"src_ip":"198.51.100.60","site":'a"} 1\nevil 1',"dport":"x\"y"})["status"],"banned"); eq(post({"src_ip":"198.51.100.61","site":["l"],"dport":[1]})["status"],"banned")
 m=urllib.request.urlopen(u+"/metrics",timeout=5).read().decode(); assert "\nevil" not in m and 'site="a___1_evil_1",dport="0"' in m,m
+# long polling
+import time,urllib.error
+def get(tag="",wait="0"):
+    t=time.time()
+    try: r=urllib.request.urlopen(urllib.request.Request(u+"/banned.nft",headers={"X-HP-Token":"t","If-None-Match":'"%s"'%tag,"X-HP-Wait":wait}),timeout=9); c=200
+    except urllib.error.HTTPError as x: r=x; c=x.code
+    return c,(r.headers["ETag"] or "").strip('"'),r.read().decode(),time.time()-t
+c,tag,l,_=get(); eq(c,200); assert "198.51.100.60 timeout" in l
+c,t2,l,dt=get(tag); eq((c,t2,l),(304,tag,"")); assert dt<.5
+c,_,_,dt=get(tag,"1"); eq(c,304); assert .9<dt<2,dt
+eq(get("other-1","5")[0],200); eq(get(tag,"-5")[0],304); eq(get(tag,"x")[0],304)
+def later(f,want):
+    threading.Timer(.5,f).start(); g=get(tag,"3"); assert (g[0]==200)==want and (.4<g[3]<1.5 or not want),g; return g
+assert "198.51.100.70 timeout" in later(lambda:b.ban("198.51.100.70"),True)[2]; tag=b.etag()
+later(lambda:b.ban("198.51.100.70"),False)                     # the same source again: no new list
+b.state["v4"]["198.51.100.70"]["expiry"]-=61; later(lambda:b.ban("198.51.100.70"),True); tag=b.etag()
+assert "198.51.100.70" not in later(lambda:b.set_local("kal","10.0.0.1",["198.51.100.70/32"]),True)[2]; eq(b._waiting,0)
 srv.shutdown()
 print("hp-band: all checks passed")

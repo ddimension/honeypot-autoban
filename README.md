@@ -3,7 +3,7 @@
 Decoy ports that ban whoever touches them, on every firewall you have:
 
 ```
-attacker ──► hp-sensor ──report──► hp-band ◄──poll── hp-enforcer ──► nftables
+attacker ──► hp-sensor ──report──► hp-band ◄─follow── hp-enforcer ──► nftables
              (decoy ports)         (ban list)        (each firewall)
 ```
 
@@ -11,7 +11,7 @@ attacker ──► hp-sensor ──report──► hp-band ◄──poll── h
 |---|---|
 | `hp-sensor` | listens on decoy TCP ports (IPv4 and IPv6), closes every connection at once and reports its source. C, needs only libcurl |
 | `hp-band` | the central service: allowlist, ban list with growing timeouts, Prometheus metrics. Python, standard library only |
-| `hp-enforcer` | polls the ban list and drops the listed sources in its own table `inet honeypot` (prerouting, priority raw), so a reload of the firewall leaves it alone. Shell, needs `nft` and `curl` |
+| `hp-enforcer` | follows the ban list (long polling: a new ban is in force about a second later) and drops the listed sources in its own table `inet honeypot` (prerouting, priority raw), so a reload of the firewall leaves it alone. Shell, needs `nft` and `curl` |
 
 Sensor and enforcer run on OpenWrt and Debian, the service on Debian (or
 anything with Python 3.9). Nothing runs until it is configured.
@@ -145,9 +145,10 @@ minute; it finds delegated prefixes that systemd-networkd or dhcpcd hold with an
 - `allow` holds sources that are never dropped here. Private ranges are preset;
   **add your own management networks** before you enforce.
 - The answer is never run as an nft script. Only addresses with a timeout are
-  taken from it, IPv4 /16 or longer and IPv6 /32 or longer.
+  taken from it, IPv4 /16 or longer and IPv6 /32 or longer. They must not
+  overlap, or nftables refuses the list and the previous one stays.
 - If the service is down, the last list stays and its entries time out.
-- HA pair: run it on both nodes, each one polls for itself.
+- HA pair: run it on both nodes, each one follows the list for itself.
 - It replaces any hand-made setup that uses the table `inet honeypot`. Remove
   that one first, or the two overwrite each other.
 

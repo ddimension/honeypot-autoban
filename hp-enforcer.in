@@ -2,8 +2,8 @@
 # hp-enforcer - keep the ban list of a honeypot ban service in nftables.
 #
 #   setup     create the table (sets, allow rules, drop rules)
-#   run       poll the ban list forever (what the service runs)
-#   once      poll it once
+#   run       follow the ban list forever (what the service runs)
+#   once      fetch it once
 #   status    number of banned entries, and the rules with their counters
 #   teardown  remove the table
 #
@@ -12,6 +12,9 @@
 # The table "inet honeypot" is our own, so a reload of the firewall leaves it
 # alone. While the ban service is unreachable the last list stays in place and
 # every entry still expires by its own timeout.
+#
+# The service holds each request until its list changes (long polling), so a new
+# ban arrives at once. A service that cannot do that is asked every HP_INTERVAL.
 
 CONF=@confdir@/hp-enforcer.conf
 TAG=hp-enforcer
@@ -19,6 +22,10 @@ RUN=/var/run/hp-enforcer
 ALLOW4=
 ALLOW6=
 LAST=
+WAIT=0         # seconds the service may hold a request
+ETAG=          # version of the list that is loaded
+UNCHANGED=0    # answers "not modified" in a row
+CURL=
 
 log() {
 	# Under systemd stderr is the journal already.
@@ -85,13 +92,14 @@ setup() {
 	allow4=${ALLOW4:+"ip saddr { $ALLOW4 } accept"}
 	allow6=${ALLOW6:+"ip6 saddr { $ALLOW6 } accept"}
 
+	# No auto-merge: it joins neighbouring bans and gives all of them one timeout.
 	# One transaction; the leading declaration makes the delete always valid.
 	nft -f - <<-RULES
 		table inet honeypot {}
 		delete table inet honeypot
 		table inet honeypot {
-			set honeypot_banned { type ipv4_addr; flags interval, timeout; auto-merge; }
-			set honeypot_banned6 { type ipv6_addr; flags interval, timeout; auto-merge; }
+			set honeypot_banned { type ipv4_addr; flags interval, timeout; }
+			set honeypot_banned6 { type ipv6_addr; flags interval, timeout; }
 			chain prerouting {
 				type filter hook prerouting priority raw; policy accept;
 				$allow4
@@ -160,6 +168,8 @@ convert() {
 curl_config() {
 	echo "url = \"$URL\""
 	[ -z "$TOKEN" ] || echo "header = \"X-HP-Token: $TOKEN\""
+	[ "$WAIT" = 0 ] || echo "header = \"X-HP-Wait: $WAIT\""
+	[ -z "$ETAG" ] || echo "header = \"If-None-Match: \\\"$ETAG\\\"\""
 	if [ "$NO_VALIDATE" = 1 ]; then
 		echo insecure
 	elif [ -n "$CA" ]; then
@@ -168,25 +178,48 @@ curl_config() {
 }
 
 poll() {
-	local err
+	local err code tag
 
 	mkdir -p "$RUN" && chmod 700 "$RUN" || return 1
 
-	if ! curl_config | curl -q -K - -fsS --proto =http,https --max-time 15 \
-		--max-filesize 16777216 -o "$RUN/answer" 2>"$RUN/error"; then
+	# Someone may have flushed the whole ruleset. And get the list in full now
+	# and then, in case only the sets were emptied.
+	if ! nft list chain inet honeypot prerouting >/dev/null 2>&1; then
+		setup || return 1
+		ETAG=
+	fi
+	[ "$UNCHANGED" -lt 10 ] || ETAG=
+
+	# In the background, so that a signal ends the wait (see run).
+	curl_config | curl -q -K - -fsS --proto =http,https --connect-timeout 15 \
+		--max-time $((WAIT + 15)) --max-filesize 16777216 -o "$RUN/answer" \
+		-w '%{http_code} %header{etag}\n' >"$RUN/result" 2>"$RUN/error" &
+	CURL=$!
+	if ! wait "$CURL"; then
 		log_change err "cannot fetch the ban list, keeping the current one: $(head -n 1 "$RUN/error")"
 		return 1
 	fi
+	read -r code tag <"$RUN/result"
+	if [ "$code" = 304 ] && [ -n "$ETAG" ]; then
+		UNCHANGED=$((UNCHANGED + 1))
+		log_change notice "ban list is up to date"
+		return 0
+	fi
+	ETAG=
+	UNCHANGED=0
 	if ! convert <"$RUN/answer" >"$RUN/load.nft" 2>"$RUN/skipped"; then
 		log_change err "the answer is not a ban list, keeping the current one"
 		return 1
 	fi
-	# Someone may have flushed the whole ruleset.
+	# It may have been flushed while we waited.
 	nft list chain inet honeypot prerouting >/dev/null 2>&1 || setup || return 1
 	if ! err=$(nft -f "$RUN/load.nft" 2>&1); then
 		log_change err "nft rejected the ban list: $(echo "$err" | head -n 1 | cut -c1-200)"
 		return 1
 	fi
+	tag=${tag#\"}
+	tag=${tag%\"}
+	case "$tag" in *[!0-9A-Za-z_.-]*) ;; *) ETAG=$tag ;; esac
 	log_change notice "ban list is up to date$(sed 's/^/, /' "$RUN/skipped")"
 }
 
@@ -202,9 +235,18 @@ case "$1" in
 setup) setup ;;
 once) poll ;;
 run)
+	WAIT=50
+	trap 'kill "$CURL" 2>/dev/null; exit 0' TERM INT
 	while :; do
-		poll
-		sleep "$INTERVAL"
+		# With an ETag the service holds the next request itself; the second
+		# in between bundles the bans of a scan into one reload.
+		if poll && [ -n "$ETAG" ]; then
+			sleep 1
+		else
+			sleep "$INTERVAL" &
+			CURL=$!
+			wait "$CURL"
+		fi
 	done
 	;;
 status)
