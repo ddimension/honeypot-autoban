@@ -42,7 +42,7 @@ Architecture: all
 Depends: ${misc:Depends}, python3, rsyslog
 Recommends: bind9-dnsutils
 Description: rsyslog plugin that reports attacks on services to a ban service
- Reads the log lines of Traefik, Dovecot and Keycloak that rsyslog hands over and reports
+ Reads the log lines of Traefik, Dovecot, Keycloak and sshd that rsyslog hands over and reports
  requests for unknown web hosts and failed logins to a central ban service
  (hp-band), which counts them and bans by its rules.
  .

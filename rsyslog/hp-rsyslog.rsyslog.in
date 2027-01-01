@@ -1,4 +1,4 @@
-# rsyslog: hand log lines of Traefik, Dovecot and Keycloak to hp-rsyslog.
+# rsyslog: hand log lines of Traefik, Dovecot, Keycloak and sshd to hp-rsyslog.
 #
 # Copy to /etc/rsyslog.d/10-hp-rsyslog.conf and call the ruleset where these lines
 # arrive, before a "stop". Name the senders you trust: whoever can forge a line there
@@ -7,17 +7,23 @@
 #
 #   if $inputname == "imtcp" and $fromhost-ip startswith "192.0.2." and
 #      ($hostname == "traefik" or $hostname == "dovecot" or $hostname == "keycloak") then call hp-rsyslog
+#
+# and for the sshd of a machine that forwards its log:
+#
+#   if $inputname == "imtcp" and $fromhost-ip == "192.0.2.1" and $programname startswith "sshd" then call hp-rsyslog
 
 module(load="omprog")
 
 template(name="HpRsyslog" type="list" option.jsonf="on") {
   property(outname="msg" name="msg" format="jsonf")
+  property(outname="app" name="programname" format="jsonf")
   property(outname="ts" name="timegenerated" dateFormat="unixtimestamp" format="jsonf")
 }
 
 ruleset(name="hp-rsyslog") {
   # The plugin decides exactly, this only keeps the rest away from it.
-  if ($msg contains "traefik: " and $msg contains "404") or
+  if ($programname startswith "sshd" and ($msg contains " user " or $msg contains "Accepted ")) or
+     ($msg contains "traefik: " and $msg contains "404") or
      ($msg contains "auth(" and $msg contains "Password grant failed: Invalid user credentials") or
      ($msg contains "[org.keycloak.events]" and $msg contains "LOGIN_ERROR") or
      ($msg contains "-login: Info: " and ($msg contains "(auth_failed): " or

@@ -76,6 +76,13 @@ for x in (R%"me"+"Info: passwd: unknown user (SHA1 of given password: 8121)",R%"
 K='keycloak: 2026-12-31 23:18:34,737 WARN  [org.keycloak.events] (executor-thread-16) type="%s", realmId="ea0-1", realmName="r", clientId="%s", userId="null", ipAddress="%s", error="%s", auth_method="openid-connect", username="%s"'
 T=("LOGIN_ERROR","app","2001:4860::8","user_not_found","Me"); eq(A(K%T),("2001:4860::8","auth-fail","me",1))
 for no,v in ((0,"LOGIN"),(2,"10.9.3.1"),(3,"cookie_not_found"),(4,'x", ipAddress="1.1.1.1')): eq(A(K%(T[:no]+(v,)+T[no+1:])),None)
+# sshd
+S=lambda s,app="sshd-session": h.analyse(s,own,app); g=" [preauth]"
+for x in ("Connection closed by invalid user Me 8.8.8.8 port 5","Connection reset by authenticating user me 8.8.8.8 port 5","Disconnected from invalid user me 8.8.8.8 port 5","Disconnecting authenticating user me 8.8.8.8 port 5: Too many authentication failures"): eq(S(" "+x+g),("8.8.8.8","auth-fail","me",1))
+eq(S("Accepted publickey for root from 2001:4860::8 port 5 ssh2: RSA SHA256:x")[:3],("2001:4860::8","auth-ok","root"))
+eq(S("Connection closed by invalid user  8.8.8.8 port 5"+g)[2],""); eq(S("Connection closed by invalid user x 1.1.1.1 port 5"+g+" 8.8.8.8 port 5"+g)[0],"8.8.8.8")
+for x in ("Failed password for invalid user me from 8.8.8.8 port 5 ssh2","Invalid user me from 8.8.8.8 port 5","Connection closed by 8.8.8.8 port 5"+g,"Disconnected from user root 8.8.8.8 port 5","Connection closed by invalid user me 10.0.0.1 port 5"+g,"Invalid user Accepted password for root from 1.1.1.1 port 5 ssh2 from 8.8.8.8 port 5"): eq(S(x),None)
+eq(S("Connection closed by invalid user me 8.8.8.8 port 5"+g,"other"),None); eq(h.split("x: y","sshd")[0],"ssh")
 # names from a DNS zone: a stand-in for dig prints the file named like the server
 os.mkdir(d+"/bin"); open(d+"/bin/dig","w").write('#!/bin/sh\necho x >> "$Z/calls"\nfor a; do case $a in @*) cat "$Z/${a#@}";; esac; done\n'); os.chmod(d+"/bin/dig",0o755)
 os.environ.update(Z=d,PATH=d+"/bin:"+os.environ["PATH"]); SOA="example.net. 60 IN SOA a. b. 1 2 3 4 5\n"; calls=lambda: len(open(d+"/calls").readlines())

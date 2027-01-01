@@ -1,3 +1,10 @@
+honeypot-autoban (1.5.0-0~av1) trixie; urgency=medium
+
+  * hp-rsyslog: failed logins of OpenSSH, one for each connection. Needs the new
+    template with "app" from the example configuration.
+
+ -- Andre Valentin <avalentin@marcant.net>  Fri, 01 Jan 2027 21:10:00 +0100
+
 honeypot-autoban (1.4.0-0~av1) trixie; urgency=medium
 
   * hp-rsyslog: HP_ZONES and HP_DNS. The plugin reads the names of the own DNS

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """hp-rsyslog - rsyslog output plugin (omprog) that reports attacks on real services.
 
-rsyslog starts it and hands over the log lines of Traefik, Dovecot and Keycloak, one JSON
-object per line: {"msg": "...", "ts": "<unix time>"}. Unknown web hosts and failed logins
+rsyslog starts it and hands over the log lines of Traefik, Dovecot, Keycloak and sshd, one
+JSON object per line: {"msg": "...", "app": "...", "ts": "<unix time>"}. Unknown web hosts and failed logins
 go to hp-band, which counts them and decides (hp-band.rules). Standard library only.
 
 It speaks omprog's confirmation protocol: "OK" when a line is done, anything else
@@ -45,6 +45,19 @@ KEYCLOAK = re.compile(r'[\d-]{10} [\d:,.]{8,12} WARN +\[org\.keycloak\.events\] 
                       r'realmId="[^"]*", realmName="[^"]*", clientId="[^"]*", userId="[^"]*", ipAddress="([^"]*)", '
                       r'error="(?:invalid_user_credentials|user_not_found|user_disabled|user_temporarily_disabled)"(.*)')
 
+# OpenSSH: the end of a connection that never got in. One line for each, with passwords
+# or without; the name before the address is free text, so the last address counts.
+SSH_END = re.compile(r'(?:Connection (?:closed|reset) by|Disconnected from|Disconnecting) (?:invalid|authenticating) user '
+                     r'(.*) ([0-9a-fA-F.:]+) port [0-9]+(?:: Too many authentication failures)? \[preauth\]')
+SSH_OK = re.compile(r'Accepted [\w/-]+ for (.*) from ([0-9a-fA-F.:]+) port [0-9]+ ssh2(?:: .*)?')
+
+def ssh(msg):
+    for pattern, kind in ((SSH_END, "auth-fail"), (SSH_OK, "auth-ok")):
+        m = pattern.fullmatch(msg)
+        if m:
+            return m[2], kind, m[1].lower(), 1
+    return None
+
 def traefik(msg, own):
     if msg.startswith("{"):
         try:
@@ -85,16 +98,18 @@ def dovecot(msg):
     n = re.search(r"\(auth failed, ([0-9]{1,6}) attempts", what)
     return (ip, "auth-fail", user, int(n[1])) if n and what.rstrip().endswith("(auth_failed):") else None
 
-def split(msg):
+def split(msg, app=""):
     """(service, its message)"""
+    if app.startswith("sshd"):      # sshd, sshd-session, sshd-auth
+        return "ssh", msg.strip()
     app, _, rest = msg.replace("\ufeff", "").strip().partition(": ")
     return app, rest
 
-def analyse(msg, own=lambda host: False):
+def analyse(msg, own=lambda host: False, app=""):
     """(address, kind, name, count) or None"""
-    app, rest = split(msg)
+    app, rest = split(msg, app)
     hit = (traefik(rest, own) if app == "traefik" else dovecot(rest) if app == "dovecot" else
-           keycloak(rest) if app == "keycloak" else None)
+           keycloak(rest) if app == "keycloak" else ssh(rest) if app == "ssh" else None)
     if not hit:
         return None
     try:
@@ -175,7 +190,8 @@ class Reporter:
         """Handle one line of rsyslog, returns the answer."""
         try:
             e = json.loads(line)
-            hit = analyse(e["msg"], self.own)
+            app = str(e.get("app", ""))
+            hit = analyse(e["msg"], self.own, app)
             ts = int(e["ts"])
         except (ValueError, KeyError, TypeError, AttributeError):
             return "OK"     # will not get better by repeating it
@@ -185,7 +201,7 @@ class Reporter:
         # hp-band only needs to tell the names apart, not to know them
         ident = hmac.new(self.token.encode(), name.encode(), hashlib.sha256).hexdigest()[:16]
         body = {"src_ip": ip, "site": self.site, "kind": kind, "id": ident, "count": count, "ts": ts,
-                "service": split(e["msg"])[0]}
+                "service": split(e["msg"], app)[0]}
         req = urllib.request.Request(self.url, json.dumps(body).encode(), {"X-HP-Token": self.token})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:

@@ -11,7 +11,7 @@ attacker ──► hp-sensor ──report──► hp-band ◄─follow── hp
 |---|---|
 | `hp-sensor` | listens on decoy TCP ports (IPv4 and IPv6), closes every connection at once and reports its source. C, needs only libcurl |
 | `hp-band` | the central service: allowlist, ban list with growing timeouts, Prometheus metrics. Python, standard library only |
-| `hp-rsyslog` | plugin for rsyslog: reports unknown web hosts (Traefik) and failed logins (Dovecot, Keycloak) from the logs. Python, standard library only |
+| `hp-rsyslog` | plugin for rsyslog: reports unknown web hosts (Traefik) and failed logins (Dovecot, Keycloak, OpenSSH) from the logs. Python, standard library only |
 | `hp-enforcer` | follows the ban list (long polling: a new ban is in force about a second later) and drops the listed sources in its own table `inet honeypot` (prerouting, priority raw), so a reload of the firewall leaves it alone. Shell, needs `nft` and `curl` |
 
 Sensor and enforcer run on OpenWrt and Debian, the service on Debian (or
@@ -125,6 +125,9 @@ rsyslogd -N1 && systemctl restart rsyslog
 - Keycloak: `LOGIN_ERROR` with a wrong name or password. Good logins are only logged
   at debug level, so they spare nobody here. Logins that another service passes on
   carry its internal address and are ignored.
+- OpenSSH: each connection that ends before a login counts once, whether it tried a
+  password or a key. A good login spares its address as usual. The machine has to
+  forward its log over TCP, and the template must pass `app` (`programname`).
 - Private addresses are ignored. If you only see those, the service does not get
   the address of the client (proxy protocol, `externalTrafficPolicy: Local`).
 
