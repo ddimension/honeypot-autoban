@@ -76,6 +76,16 @@ for x in (R%"me"+"Info: passwd: unknown user (SHA1 of given password: 8121)",R%"
 K='keycloak: 2026-12-31 23:18:34,737 WARN  [org.keycloak.events] (executor-thread-16) type="%s", realmId="ea0-1", realmName="r", clientId="%s", userId="null", ipAddress="%s", error="%s", auth_method="openid-connect", username="%s"'
 T=("LOGIN_ERROR","app","2001:4860::8","user_not_found","Me"); eq(A(K%T),("2001:4860::8","auth-fail","me",1))
 for no,v in ((0,"LOGIN"),(2,"10.9.3.1"),(3,"cookie_not_found"),(4,'x", ipAddress="1.1.1.1')): eq(A(K%(T[:no]+(v,)+T[no+1:])),None)
+# names from a DNS zone: a stand-in for dig prints the file named like the server
+os.mkdir(d+"/bin"); open(d+"/bin/dig","w").write('#!/bin/sh\necho x >> "$Z/calls"\nfor a; do case $a in @*) cat "$Z/${a#@}";; esac; done\n'); os.chmod(d+"/bin/dig",0o755)
+os.environ.update(Z=d,PATH=d+"/bin:"+os.environ["PATH"]); SOA="example.net. 60 IN SOA a. b. 1 2 3 4 5\n"; calls=lambda: len(open(d+"/calls").readlines())
+zone=lambda f,*n: open(d+"/"+f,"w").write(SOA+"".join("%s.example.net. 60 IN %s\n"%x for x in n)+SOA)
+open(d+"/cut","w").write(SOA+"www.example.net. 60 IN A 192.0.2.1\n"); conf={"HP_HOSTS":"other.example","HP_ZONES":"Example.net.","HP_DNS":"none, cut,good"}
+o=h.own_names(conf); eq([o("nope.example.net"),o("198.51.100.1"),o("notexample.net"),o("other.example")],[True,False,False,True]); eq(calls(),3)   # no list yet: no attack
+zone("good",("WWW","A 192.0.2.1"),("*.apps","CNAME www"),("txt","TXT x"),("sub","NS ns.sub"))
+o=h.own_names(conf); eq([o(x+"example.net") for x in ("www.","a.apps.","txt.","sub.","www.example.net.evil.","guess.")],[True,True,False,False,False,False]); eq(calls(),6)    # one transfer for all
+zone("good",("new","AAAA ::1")); eq([o("www.example.net"),o("new.example.net")],[True,False]); z=h.Zone("example.net",["good"]); z.AGE=0; assert z.own("new.example.net")
+zone("good",("newer","A 192.0.2.1")); assert z.own("newer.example.net") and not z.own("new.example.net"); os.remove(d+"/good"); eq([z.own("newer.example.net"),z.own("x.example.net")],[True,False])   # the last list stays
 # the whole plugin, speaking omprog's protocol; a dead ban service makes rsyslog repeat
 b.RULE_LIST[:]=[("auth-fail","distinct",2,3600,3600,"ban")]; b.events.clear()
 open(d+"/p","w").write("HP_BAND_URL=%s/event\nHP_BAND_TOKEN=t\nHP_SITE=x\n"%u)

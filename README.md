@@ -112,6 +112,13 @@ rsyslogd -N1 && systemctl restart rsyslog
   from senders you trust, over TCP.
 - Traefik: the JSON access log is best. The text log has no host name, so a wrong
   path on a real host looks the same (`http-noroute`).
+- Own web hosts stand in `HP_HOSTS`, or the plugin reads them from your DNS zones
+  (`HP_ZONES`, `HP_DNS`, needs `dig`): every name with an address is an own host, any
+  other name below the zone is unknown. It looks again when an unknown name turns up,
+  at most once a minute. The name server must allow the transfer, in BIND:
+  `allow-transfer { 192.0.2.10; };`. Without a list it reports no name of that zone,
+  and when a transfer fails, the last list stays valid. Delegated zones are not
+  included, add them to `HP_ZONES` or `HP_HOSTS`.
 - Dovecot: temporary failures and connections without a login do not count. With
   oauth2 (password grant) a wrong password is a temporary failure to Dovecot; there
   the line `Password grant failed: Invalid user credentials` counts instead.

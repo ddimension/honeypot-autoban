@@ -14,8 +14,13 @@ Configuration (/etc/hp-rsyslog.conf or HP_CONF; KEY=VALUE):
   HP_SITE         name of this site
   HP_HOSTS        own web hosts, comma-separated, "*.example.net" covers all below it;
                   a missing route there is no attack
+  HP_ZONES        own DNS zones, comma-separated: every name in them is an own host too,
+                  any other name below them is unknown. Needs "dig" and a name server
+                  that allows this machine to transfer the zone (AXFR)
+  HP_DNS          these name servers, comma-separated, tried in this order
 """
-import hashlib, hmac, ipaddress, json, os, re, sys, syslog, urllib.error, urllib.request
+import hashlib, hmac, ipaddress, json, os, re, subprocess, sys, syslog, time
+import urllib.error, urllib.request
 
 def load_conf(path):
     conf = {}
@@ -106,10 +111,64 @@ def own_hosts(spec):
     below = tuple(h[1:] for h in names if h.startswith("*."))
     return lambda host: host in exact or (bool(below) and host.endswith(below))
 
+class Zone:
+    """The names of a DNS zone, read by a zone transfer when an unknown one turns up."""
+    AGE = 60        # at most one transfer in so many seconds, whatever is asked for
+
+    def __init__(self, zone, servers):
+        self.zone, self.servers = zone, servers
+        self.known, self.tried, self.failing = None, None, False
+
+    def covers(self, host):
+        return host == self.zone or host.endswith("." + self.zone)
+
+    def transfer(self, server):
+        out = subprocess.run(["dig", "+time=2", "+tries=1", "+noall", "+answer", "-t", "AXFR", "-q", self.zone,
+                              "@" + server], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=3).stdout.decode("ascii", "replace")
+        rows = [f for f in (line.split(None, 4) for line in out.splitlines()) if len(f) == 5 and f[0][0] != ";"]
+        # a complete transfer begins and ends with the SOA
+        if len(rows) < 2 or rows[0][3] != "SOA" or rows[-1][3] != "SOA":
+            raise ValueError("no complete transfer")
+        return own_hosts(",".join(f[0].rstrip(".") for f in rows if f[3] in ("A", "AAAA", "CNAME", "HTTPS")))
+
+    def load(self):
+        why = "HP_DNS is empty"
+        for server in self.servers:
+            try:
+                self.known = self.transfer(server)
+            except (OSError, ValueError, subprocess.SubprocessError) as x:
+                why = f"{server}: {x}"
+                continue
+            if self.failing:
+                self.failing = False
+                syslog.syslog(syslog.LOG_NOTICE, f"zone {self.zone} is back")
+            return
+        if not self.failing:
+            self.failing = True
+            syslog.syslog(syslog.LOG_ERR, f"zone {self.zone} not read, the last names stay valid: {why}")
+
+    def own(self, host):
+        if self.known and self.known(host):
+            return True
+        # Not there: perhaps it is new, so look again before calling it an attack.
+        now = time.monotonic()
+        if self.tried is None or now - self.tried >= self.AGE:
+            self.load()
+            self.tried = time.monotonic()
+        # never read so far: nobody can say that a name is unknown
+        return self.known is None or self.known(host)
+
+def own_names(conf):
+    hosts = own_hosts(conf.get("HP_HOSTS", ""))
+    servers = [s.strip() for s in conf.get("HP_DNS", "").split(",") if s.strip()][:3]  # rsyslog waits 15 s
+    zones = [Zone(z.strip().lower().rstrip("."), servers) for z in conf.get("HP_ZONES", "").split(",") if z.strip()]
+    return lambda host: hosts(host) or any(z.own(host) for z in zones if z.covers(host))
+
 class Reporter:
     def __init__(self, conf):
         self.url, self.token = conf["HP_BAND_URL"], conf["HP_BAND_TOKEN"]
-        self.site, self.own = conf.get("HP_SITE", ""), own_hosts(conf.get("HP_HOSTS", ""))
+        self.site, self.own = conf.get("HP_SITE", ""), own_names(conf)
         self.failing = False
 
     def line(self, line):
