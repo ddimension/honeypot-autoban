@@ -31,6 +31,7 @@ eq(b.ban("198.51.100.7",23)["status"],"banned")  # decoy ports spare nobody
 b.EVENT_KEYS_MAX=5
 for i in range(20): E("203.0.113.%d"%i)
 eq(len(b.events),5)
+b.load_metrics({"rule_events":[["web","old",7]]}); eq(b.metrics["rule_events"][("web","old","")],7)
 with b._lock: b.save_state()
 b.load_state(); assert b.state["ok"]
 # over http, unban
@@ -68,13 +69,20 @@ for x in ("no auth attempts in 0 secs) (no_auth_attempts","auth failed, 1 attemp
 eq(A(bad%(1,"x>, rip=1.1.1.1, lip=1.1.1.1, session=<a"))[0],"8.8.8.8"); eq(A(bad%(1,"x>, rip=1.1.1.1, lip=1.1.1.1, session=<a>"))[0],"8.8.8.8")
 eq(A(P+"Login aborted: x (no_auth_attempts): user=<(auth failed, 9 attempts) (auth_failed):>, rip=8.8.8.8, lip=9.9.9.9, session=<a>"),None)
 eq(A("sshd: "+bad%(1,"x")),None)
+# Dovecot with oauth2, Keycloak
+R="dovecot: Dec 31 23:18:34 auth(%s,8.8.8.8,sasl:plain)<ShWL/fZ+dIl>: "; G="Error: oauth2: oauth2 failed: Password grant failed: Invalid user credentials"
+eq(A(R%"Me"+G),("8.8.8.8","auth-fail","me",1)); eq(A(R%("x,1.1.1.1,sasl:plain)<a>: "+G)+G)[0],"8.8.8.8")
+for x in (R%"me"+"Info: passwd: unknown user (SHA1 of given password: 8121)",R%"me"+"Error: oauth2: oauth2 failed: Password grant failed: connect() failed: Connection timed out",R%("x,1.1.1.1,sasl:plain)<a>: "+G)+"Info: y"): eq(A(x),None)
+K='keycloak: 2026-12-31 23:18:34,737 WARN  [org.keycloak.events] (executor-thread-16) type="%s", realmId="ea0-1", realmName="r", clientId="%s", userId="null", ipAddress="%s", error="%s", auth_method="openid-connect", username="%s"'
+T=("LOGIN_ERROR","app","2001:4860::8","user_not_found","Me"); eq(A(K%T),("2001:4860::8","auth-fail","me",1))
+for no,v in ((0,"LOGIN"),(2,"10.9.3.1"),(3,"cookie_not_found"),(4,'x", ipAddress="1.1.1.1')): eq(A(K%(T[:no]+(v,)+T[no+1:])),None)
 # the whole plugin, speaking omprog's protocol; a dead ban service makes rsyslog repeat
 b.RULE_LIST[:]=[("auth-fail","distinct",2,3600,3600,"ban")]; b.events.clear()
 open(d+"/p","w").write("HP_BAND_URL=%s/event\nHP_BAND_TOKEN=t\nHP_SITE=x\n"%u)
 p=subprocess.Popen([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/p"},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 def say(s): p.stdin.write(s+"\n"); p.stdin.flush(); return p.stdout.readline().strip()
 eq(p.stdout.readline(),"OK\n"); L=lambda n: json.dumps({"msg":bad%(1,n),"ts":str(now)})
-eq([say(x) for x in ("nix","[]",'{"msg":5,"ts":"1"}',L("a"),L("b"))],["OK"]*5); assert "8.8.8.8" in b.state["v4"]
+eq([say(x) for x in ("nix","[]",'{"msg":5,"ts":"1"}',L("a"),L("b"))],["OK"]*5); assert "8.8.8.8" in b.state["v4"]; eq(b.metrics["rule_events"][("auth-fail","x","dovecot")],2)
 open(d+"/q","w").write("HP_BAND_URL=%s/hit\nHP_BAND_TOKEN=t\n"%u); eq(subprocess.run([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/q"},stdin=subprocess.DEVNULL,capture_output=True).returncode,1)
 srv.shutdown(); srv.server_close(); assert say(L("c")).startswith("Error"); p.stdin.close(); eq(p.wait(5),0)
 print("hp-band rules, hp-rsyslog: all checks passed")

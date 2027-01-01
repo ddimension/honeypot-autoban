@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """hp-rsyslog - rsyslog output plugin (omprog) that reports attacks on real services.
 
-rsyslog starts it and hands over the log lines of Traefik and Dovecot, one JSON object
-per line: {"msg": "...", "ts": "<unix time>"}. Unknown web hosts and failed logins
+rsyslog starts it and hands over the log lines of Traefik, Dovecot and Keycloak, one JSON
+object per line: {"msg": "...", "ts": "<unix time>"}. Unknown web hosts and failed logins
 go to hp-band, which counts them and decides (hp-band.rules). Standard library only.
 
 It speaks omprog's confirmation protocol: "OK" when a line is done, anything else
@@ -32,6 +32,14 @@ LOGIN = re.compile(r'(?:\w{3} [ 0-9]\d [\d:]{8} )?(?:imap|pop3|submission|manage
 # the last one in the line; after it come only fields of Dovecot itself
 RIP = re.compile(r'(.*)>, (?:method=[\w-]+, )?rip=([0-9a-fA-F.:]+), lip=[0-9a-fA-F.:]+(?:, [^<>]*)?(?:, session=<[^<>]*>)?')
 
+# Dovecot with oauth2: a wrong password is an "error" there, so the login line only says
+# "temporary failure", as it does when the identity provider is down. This line is exact.
+REJECTED = re.compile(r'(?:\w{3} [ 0-9]\d [\d:]{8} )?auth\((.*),([0-9a-fA-F.:]+),sasl:[\w-]+\)<[^<>]*>: '
+                      r'Error: oauth2: oauth2 failed: Password grant failed: Invalid user credentials')
+KEYCLOAK = re.compile(r'[\d-]{10} [\d:,.]{8,12} WARN +\[org\.keycloak\.events\] \([^()]*\) type="LOGIN_ERROR", '
+                      r'realmId="[^"]*", realmName="[^"]*", clientId="[^"]*", userId="[^"]*", ipAddress="([^"]*)", '
+                      r'error="(?:invalid_user_credentials|user_not_found|user_disabled|user_temporarily_disabled)"(.*)')
+
 def traefik(msg, own):
     if msg.startswith("{"):
         try:
@@ -47,7 +55,17 @@ def traefik(msg, own):
     m = CLF.fullmatch(msg)
     return (m[1], "http-noroute", "", 1) if m else None
 
+def keycloak(msg):
+    # Logins that another service passes on carry its internal address and are dropped later.
+    m = KEYCLOAK.fullmatch(msg)
+    if not m or "ipAddress=" in m[2]:
+        return None
+    return m[1], "auth-fail", (re.findall(r'username="([^"]*)"', m[2]) or [""])[-1].lower(), 1
+
 def dovecot(msg):
+    m = REJECTED.fullmatch(msg)
+    if m:
+        return m[2], "auth-fail", m[1].lower(), 1
     m = LOGIN.fullmatch(msg)
     if not m:
         return None
@@ -62,11 +80,16 @@ def dovecot(msg):
     n = re.search(r"\(auth failed, ([0-9]{1,6}) attempts", what)
     return (ip, "auth-fail", user, int(n[1])) if n and what.rstrip().endswith("(auth_failed):") else None
 
+def split(msg):
+    """(service, its message)"""
+    app, _, rest = msg.replace("\ufeff", "").strip().partition(": ")
+    return app, rest
+
 def analyse(msg, own=lambda host: False):
     """(address, kind, name, count) or None"""
-    msg = msg.replace("\ufeff", "").strip()
-    app, _, rest = msg.partition(": ")
-    hit = traefik(rest, own) if app == "traefik" else dovecot(rest) if app == "dovecot" else None
+    app, rest = split(msg)
+    hit = (traefik(rest, own) if app == "traefik" else dovecot(rest) if app == "dovecot" else
+           keycloak(rest) if app == "keycloak" else None)
     if not hit:
         return None
     try:
@@ -102,7 +125,8 @@ class Reporter:
         ip, kind, name, count = hit
         # hp-band only needs to tell the names apart, not to know them
         ident = hmac.new(self.token.encode(), name.encode(), hashlib.sha256).hexdigest()[:16]
-        body = {"src_ip": ip, "site": self.site, "kind": kind, "id": ident, "count": count, "ts": ts}
+        body = {"src_ip": ip, "site": self.site, "kind": kind, "id": ident, "count": count, "ts": ts,
+                "service": split(e["msg"])[0]}
         req = urllib.request.Request(self.url, json.dumps(body).encode(), {"X-HP-Token": self.token})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:

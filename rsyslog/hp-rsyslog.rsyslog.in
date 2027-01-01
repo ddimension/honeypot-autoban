@@ -1,4 +1,4 @@
-# rsyslog: hand log lines of Traefik and Dovecot to hp-rsyslog.
+# rsyslog: hand log lines of Traefik, Dovecot and Keycloak to hp-rsyslog.
 #
 # Copy to /etc/rsyslog.d/10-hp-rsyslog.conf and call the ruleset where these lines
 # arrive, before a "stop". Name the senders you trust: whoever can forge a line there
@@ -6,7 +6,7 @@
 # where the host name is the Kubernetes namespace:
 #
 #   if $inputname == "imtcp" and $fromhost-ip startswith "192.0.2." and
-#      ($hostname == "traefik" or $hostname == "dovecot") then call hp-rsyslog
+#      ($hostname == "traefik" or $hostname == "dovecot" or $hostname == "keycloak") then call hp-rsyslog
 
 module(load="omprog")
 
@@ -18,6 +18,8 @@ template(name="HpRsyslog" type="list" option.jsonf="on") {
 ruleset(name="hp-rsyslog") {
   # The plugin decides exactly, this only keeps the rest away from it.
   if ($msg contains "traefik: " and $msg contains "404") or
+     ($msg contains "auth(" and $msg contains "Password grant failed: Invalid user credentials") or
+     ($msg contains "[org.keycloak.events]" and $msg contains "LOGIN_ERROR") or
      ($msg contains "-login: Info: " and ($msg contains "(auth_failed): " or
       $msg contains "Info: Login: " or $msg contains "Info: Logged in: ")) then {
     action(type="omprog" name="hp-rsyslog" binary="@libexecdir@/hp-rsyslog"

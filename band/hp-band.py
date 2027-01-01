@@ -48,7 +48,7 @@ metrics = {
     "bans_by_port": defaultdict(int),  # (ver, site, dport) -> int
     "allow_skips": defaultdict(int),   # (ver, site) -> int
     "hits": defaultdict(int),          # (ver, site, dport) -> int
-    "rule_events": defaultdict(int),   # (kind, site) -> int
+    "rule_events": defaultdict(int),   # (kind, site, service) -> int
     "rule_matches": defaultdict(int),  # (kind, count, limit, result) -> int
     "bad_token": 0,
     "bad_ip": 0,
@@ -167,6 +167,9 @@ def load_metrics(saved):
             metrics[k] = int(saved[k])
         else:
             metrics[k].update({tuple(map(str, labels)): int(n) for *labels, n in saved[k]})
+    # up to 1.2.0 an event had no service
+    for k in [k for k in metrics["rule_events"] if len(k) == 2]:
+        metrics["rule_events"][(*k, "")] += metrics["rule_events"].pop(k)
 
 def etag():
     return f"{_boot}-{_version}"
@@ -306,7 +309,7 @@ def unban(ip):
     log({"event": "unban", "src_ip": str(addr), "keys": gone})
     return {"status": "ok", "unbanned": gone}
 
-def event(ip, kind, site, ident="", count=1, ts=None):
+def event(ip, kind, site, ident="", count=1, ts=None, service=""):
     """Count an event of a service and ban the source if a rule is met."""
     try:
         ip = str(parse(ipaddress.ip_address, ip))
@@ -314,7 +317,7 @@ def event(ip, kind, site, ident="", count=1, ts=None):
         metrics["bad_ip"] += 1
         return {"status": "bad_ip"}
     now = int(time.time())
-    metrics["rule_events"][(kind, site)] += 1
+    metrics["rule_events"][(kind, site, service)] += 1
     if allowed(ip):
         return {"status": "allowlisted"}
     # The time of the log line counts: a backlog after an outage is no burst.
@@ -348,7 +351,7 @@ def event(ip, kind, site, ident="", count=1, ts=None):
                       "brake" if len(rule_bans) >= RULE_BANS_MAX else "ban")
             metrics["rule_matches"][(kind, what, str(limit), result)] += 1
             log({"event": "rule", "result": result, "key": key, "kind": kind, "count": what,
-                 "limit": limit, "window": window, "site": site})
+                 "limit": limit, "window": window, "site": site, "service": service})
             if result == "ban":
                 rule_bans.append(now)
                 length = max(length, ttl)
@@ -423,8 +426,8 @@ def render_metrics():
         [f'hp_band_allow_skips_total{{ver="{v}",site="{s}"}} {n}'
          for (v, s), n in sorted(metrics["allow_skips"].items())])
     add("hp_band_rule_events_total", "Events reported by services", "counter",
-        [f'hp_band_rule_events_total{{kind="{k}",site="{s}"}} {n}'
-         for (k, s), n in sorted(metrics["rule_events"].items())])
+        [f'hp_band_rule_events_total{{kind="{k}",site="{s}",service="{v}"}} {n}'
+         for (k, s, v), n in sorted(metrics["rule_events"].items())])
     add("hp_band_rule_matches_total", "Rules met, by what followed", "counter",
         [f'hp_band_rule_matches_total{{kind="{k}",count="{c}",limit="{m}",result="{r}"}} {n}'
          for (k, c, m, r), n in sorted(metrics["rule_matches"].items())])
@@ -594,7 +597,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/event" or "kind" in hit:
             # never fall back to a ban at once
             kind = re.sub(r"[^a-z0-9-]", "_", str(hit.get("kind"))[:32])
-            res = event(ip, kind, site, str(hit.get("id") or "")[:64], hit.get("count", 1), hit.get("ts"))
+            service = re.sub(r"[^a-z0-9-]", "_", str(hit.get("service") or "")[:32])
+            res = event(ip, kind, site, str(hit.get("id") or "")[:64], hit.get("count", 1), hit.get("ts"), service)
         else:
             res = ban(ip, dport, site)
         return self._send(200, (json.dumps(res) + "\n").encode(), "application/json")
