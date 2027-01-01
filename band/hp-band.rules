@@ -5,7 +5,8 @@
 #   http-host     a request for a web host that nobody serves (Traefik, JSON log)
 #   http-noroute  a request without a route (Traefik, text log: the host is unknown,
 #                 so a wrong path on a real host counts too)
-#   auth-fail     a failed login (Dovecot, Keycloak)
+#   auth-fail     a failed login (Dovecot, Keycloak, OpenSSH)
+#   auth-trap     a failed login with a name from HP_TRAPS, which nobody here ever had
 # count     events = each one, distinct = different login names or hosts
 # limit     so many ...
 # window    ... within this time (s, m, h, d)
@@ -21,3 +22,4 @@ http-noroute  events    3      24h     24h  observe
 auth-fail     distinct  3      24h     24h  observe
 auth-fail     events    3      24h     24h  observe
 auth-fail     events    20     1h      1h   observe
+auth-trap     events    1      24h     24h  observe

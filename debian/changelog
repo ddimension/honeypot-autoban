@@ -1,3 +1,11 @@
+honeypot-autoban (1.6.0-0~av1) trixie; urgency=medium
+
+  * hp-rsyslog: HP_TRAPS, login names as bait. A failed login with one of them is
+    reported as auth-trap.
+  * hp-band: example rule for auth-trap, it only observes.
+
+ -- Andre Valentin <avalentin@marcant.net>  Fri, 01 Jan 2027 21:30:00 +0100
+
 honeypot-autoban (1.5.0-0~av1) trixie; urgency=medium
 
   * hp-rsyslog: failed logins of OpenSSH, one for each connection. Needs the new

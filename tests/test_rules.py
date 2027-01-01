@@ -94,12 +94,14 @@ o=h.own_names(conf); eq([o(x+"example.net") for x in ("www.","a.apps.","txt.","s
 zone("good",("new","AAAA ::1")); eq([o("www.example.net"),o("new.example.net")],[True,False]); z=h.Zone("example.net",["good"]); z.AGE=0; assert z.own("new.example.net")
 zone("good",("newer","A 192.0.2.1")); assert z.own("newer.example.net") and not z.own("new.example.net"); os.remove(d+"/good"); eq([z.own("newer.example.net"),z.own("x.example.net")],[True,False])   # the last list stays
 # the whole plugin, speaking omprog's protocol; a dead ban service makes rsyslog repeat
-b.RULE_LIST[:]=[("auth-fail","distinct",2,3600,3600,"ban")]; b.events.clear()
-open(d+"/p","w").write("HP_BAND_URL=%s/event\nHP_BAND_TOKEN=t\nHP_SITE=x\n"%u)
+b.RULE_LIST[:]=[("auth-fail","distinct",2,3600,3600,"ban"),("auth-trap","events",1,3600,3600,"ban")]; b.events.clear()
+open(d+"/p","w").write("HP_BAND_URL=%s/event\nHP_BAND_TOKEN=t\nHP_SITE=x\nHP_TRAPS=Bait, bait2\n"%u)
 p=subprocess.Popen([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/p"},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 def say(s): p.stdin.write(s+"\n"); p.stdin.flush(); return p.stdout.readline().strip()
 eq(p.stdout.readline(),"OK\n"); L=lambda n: json.dumps({"msg":bad%(1,n),"ts":str(now)})
 eq([say(x) for x in ("nix","[]",'{"msg":5,"ts":"1"}',L("a"),L("b"))],["OK"]*5); assert "8.8.8.8" in b.state["v4"]; eq(b.metrics["rule_events"][("auth-fail","x","dovecot")],2)
+for ip,n,ban in (("9.9.9.1","bait@x.example",1),("9.9.9.2","BAIT2",1),("9.9.9.3","baiter",0),("9.9.9.4","x@bait",0)): eq(say(L(n).replace("8.8.8.8",ip)),"OK"); eq(ip in b.state["v4"],bool(ban))
+eq(say(json.dumps({"msg":P+"Login: user=<bait>, method=PLAIN, rip=9.9.9.5, lip=9.9.9.9, mpid=12, TLS, session=<abc>","ts":str(now)})),"OK"); assert "9.9.9.5" not in b.state["v4"]
 open(d+"/q","w").write("HP_BAND_URL=%s/hit\nHP_BAND_TOKEN=t\n"%u); eq(subprocess.run([sys.executable,h.__file__],env={**os.environ,"HP_CONF":d+"/q"},stdin=subprocess.DEVNULL,capture_output=True).returncode,1)
 srv.shutdown(); srv.server_close(); assert say(L("c")).startswith("Error"); p.stdin.close(); eq(p.wait(5),0)
 print("hp-band rules, hp-rsyslog: all checks passed")

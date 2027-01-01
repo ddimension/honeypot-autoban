@@ -128,6 +128,9 @@ rsyslogd -N1 && systemctl restart rsyslog
 - OpenSSH: each connection that ends before a login counts once, whether it tried a
   password or a key. A good login spares its address as usual. The machine has to
   forward its log over TCP, and the template must pass `app` (`programname`).
+- `HP_TRAPS`: login names as bait. Many bots work through the same list of names and try
+  each address only once or twice, which no limit catches. Names from your logs that never
+  existed here are reported as `auth-trap`; the rule for it can ban at the first try.
 - Private addresses are ignored. If you only see those, the service does not get
   the address of the client (proxy protocol, `externalTrafficPolicy: Local`).
 

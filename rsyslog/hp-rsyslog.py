@@ -18,6 +18,8 @@ Configuration (/etc/hp-rsyslog.conf or HP_CONF; KEY=VALUE):
                   any other name below them is unknown. Needs "dig" and a name server
                   that allows this machine to transfer the zone (AXFR)
   HP_DNS          these name servers, comma-separated, tried in this order
+  HP_TRAPS        login names that never existed here, comma-separated. A failed login
+                  with one is reported as auth-trap instead of auth-fail
 """
 import hashlib, hmac, ipaddress, json, os, re, subprocess, sys, syslog, time
 import urllib.error, urllib.request
@@ -184,6 +186,7 @@ class Reporter:
     def __init__(self, conf):
         self.url, self.token = conf["HP_BAND_URL"], conf["HP_BAND_TOKEN"]
         self.site, self.own = conf.get("HP_SITE", ""), own_names(conf)
+        self.traps = {n.strip().lower() for n in conf.get("HP_TRAPS", "").split(",") if n.strip()}
         self.failing = False
 
     def line(self, line):
@@ -198,6 +201,8 @@ class Reporter:
         if not hit:
             return "OK"
         ip, kind, name, count = hit
+        if kind == "auth-fail" and (name in self.traps or name.partition("@")[0] in self.traps):
+            kind = "auth-trap"
         # hp-band only needs to tell the names apart, not to know them
         ident = hmac.new(self.token.encode(), name.encode(), hashlib.sha256).hexdigest()[:16]
         body = {"src_ip": ip, "site": self.site, "kind": kind, "id": ident, "count": count, "ts": ts,
